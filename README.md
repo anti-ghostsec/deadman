@@ -43,6 +43,22 @@ posts a warning in every control room (mentioning you) and emails you.
 
 What it can't cover: if every machine running it is off, nothing is sent.
 
+## Message everyone through the server
+
+Instead of `[dm_all]`, a server that has a "message everyone" admin endpoint
+can be used through `[announce]` (`url`, `token_file`). deadman POSTs
+`{"text": ...}` once, then retries one by one (`{"text", "to"}`) for anyone the
+answer lists under `failed`, so nobody gets it twice. The text is
+`messages/announce.txt`.
+
+## Appservice tokens
+
+An account can use an appservice `as_token`. Requests then act as the
+appservice's sender. `connect_to = "host:port"` makes a runner on the
+homeserver's own machine connect locally while still checking the
+certificate for the homeserver's name. `[dm_all] list_as` sends the user-list
+command as another (admin) user in the appservice's namespace.
+
 ## The room post
 
 `[matrix_room] room` can be an alias (`#room:server`), a room ID, or the room's

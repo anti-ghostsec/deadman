@@ -35,7 +35,7 @@ def check(name, cond, detail=""):
 def start():
     stop()
     LOG.write_text("")
-    for f in work.glob("state-*.json"):
+    for f in [*work.glob("state-*.json"), *work.glob("announced-*")]:
         f.unlink()
     procs.append(subprocess.Popen([sys.executable, "-I", str(MOCK), "main", str(MAIN), "@conduit:main", str(LOG),
                                    "--smtp", str(SMTP), "--admin"]))
@@ -84,6 +84,10 @@ account = "main"
 admin_room = "#admins:main"
 also_servers = ["twin"]
 
+[announce]
+url = "http://127.0.0.1:{MAIN}/announce"
+token_file = "{work}/token"
+
 [matrix_room]
 room = "friends' room"  # matched by name, case and apostrophe style ignored
 
@@ -129,6 +133,9 @@ def expect_all_once(label):
     got = sorted(l.split("invite=['")[1].rstrip("']") for l in dms)
     check(f"{label}: each user DMed exactly once", got == want, got)
     check(f"{label}: room message sent exactly once", len(room) == 1, room)
+    ann = lines(lambda l: "ANNOUNCE" in l and "TEST" not in l)
+    check(f"{label}: announce once to everyone, then once to the one it missed",
+          sorted(x.split("ANNOUNCE ")[1].split(":")[0] for x in ann) == ["everyone", "to @bob"], ann)
     mail_to = sorted(l.split("to=")[1].split()[0] for l in mails)
     check(f"{label}: each email sent exactly once", mail_to == ["a@example.org", "b@example.org"], mail_to)
 
@@ -137,6 +144,7 @@ def expect_all_once(label):
 (work / "pw").write_text("pw\n")
 (work / "msgs").mkdir()
 (work / "msgs" / "dm-all.txt").write_text("Message to every user.\n")
+(work / "msgs" / "announce.txt").write_text("Message to everyone.\n")
 (work / "msgs" / "matrix-room.txt").write_text("Message to the room.\n")
 (work / "msgs" / "email.txt").write_text("Subject: Goodbye\n\nEmail body.\n")
 home, vps = config("home"), config("vps")

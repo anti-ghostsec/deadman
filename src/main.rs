@@ -49,6 +49,7 @@ struct Config {
     messages_dir: PathBuf,
     state_file: PathBuf,
     dm_all: Option<DmAll>,
+    announce: Option<Announce>,
     matrix_room: Option<MatrixRoom>,
     email: Option<Email>,
 }
@@ -65,6 +66,10 @@ struct AcctCfg {
     control_room: String,
     /// The owner's account on this homeserver.
     owner: String,
+    /// Connect here (host:port) instead of resolving the homeserver's name,
+    /// still checking its certificate for that name. For a runner on the
+    /// homeserver's own machine, e.g. "127.0.0.1:8449".
+    connect_to: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +82,18 @@ struct DmAll {
     also_servers: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    /// With an appservice token: send the list command as this admin user
+    /// (the server ignores admin commands from its own bot).
+    list_as: Option<String>,
+}
+
+/// A server-side "message everyone" endpoint: POST {"text"} (or
+/// {"text", "to"} for one user) with an admin's access token, answering
+/// {"sent": n, "failed": [{"user": ...}]}. Uses messages/announce.txt.
+#[derive(Deserialize)]
+struct Announce {
+    url: String,
+    token_file: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -148,11 +165,14 @@ fn fmt_date(ms: i64) -> String {
 
 // ---------- matrix ----------
 
+#[derive(Clone)]
 struct Mx {
     base: String,
     token: String,
     agent: ureq::Agent,
     me: String,
+    /// Appservice: act as this user (`?user_id=`).
+    masq: Option<String>,
 }
 
 fn enc(s: &str) -> String {
@@ -167,16 +187,27 @@ fn enc(s: &str) -> String {
 }
 
 impl Mx {
-    fn new(base: &str, token: String) -> Result<Mx> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
-        let mut mx = Mx { base: base.trim_end_matches('/').to_string(), token, agent, me: String::new() };
+    fn new(base: &str, token: String, connect_to: Option<&str>) -> Result<Mx> {
+        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(30));
+        if let Some(to) = connect_to {
+            let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(to)
+                .with_context(|| format!("connect_to {to}"))?
+                .collect();
+            b = b.resolver(move |_: &str| Ok(addrs.clone()));
+        }
+        let agent = b.build();
+        let mut mx = Mx { base: base.trim_end_matches('/').to_string(), token, agent, me: String::new(), masq: None };
         let who = mx.req("GET", "/account/whoami", None)?;
         mx.me = who["user_id"].as_str().ok_or(anyhow!("whoami: no user_id"))?.to_string();
         Ok(mx)
     }
 
     fn req_opt(&self, method: &str, path: &str, body: Option<Value>) -> Result<Option<Value>> {
-        let url = format!("{}/_matrix/client/v3{}", self.base, path);
+        let mut url = format!("{}/_matrix/client/v3{}", self.base, path);
+        if let Some(u) = &self.masq {
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(&format!("user_id={}", enc(u)));
+        }
         let r = self.agent.request(method, &url).set("Authorization", &format!("Bearer {}", self.token));
         let res = match body {
             Some(b) => r.send_json(b),
@@ -309,7 +340,7 @@ struct Acct {
 }
 
 fn connect_one(a: &AcctCfg) -> Result<Acct> {
-    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?)?;
+    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?, a.connect_to.as_deref())?;
     let room = mx.resolve(&a.control_room)?;
     Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), mx, room })
 }
@@ -450,7 +481,11 @@ fn email_check(e: &Email) -> Result<()> {
 fn list_users(mx: &Mx, a: &DmAll) -> Result<Vec<String>> {
     let room = mx.resolve(&a.admin_room)?;
     let txn = format!("deadman-list-{}", now_ms());
-    let my_event = mx.text(&room, &txn, "!admin users list-users")?;
+    let sender = match &a.list_as {
+        Some(u) => Mx { masq: Some(u.clone()), ..mx.clone() },
+        None => mx.clone(),
+    };
+    let my_event = sender.text(&room, &txn, "!admin users list-users")?;
     for _ in 0..30 {
         sleep(Duration::from_secs(2));
         let v = mx.messages(&room, None, 30)?;
@@ -476,6 +511,7 @@ fn recipients(mx: &Mx, a: &DmAll, owners: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let skip = |u: &str| {
         u == mx.me || owners.iter().any(|o| o == u) || a.exclude.iter().any(|x| x == u)
+            || a.list_as.as_deref() == Some(u)
             || u.starts_with("@conduit:") || u.starts_with("@tuwunel:")
     };
     for u in list_users(mx, a)? {
@@ -500,6 +536,24 @@ fn dm(mx: &Mx, user: &str, txn: &str, body: &str) -> Result<()> {
     let room = v["room_id"].as_str().ok_or(anyhow!("createRoom: no room_id"))?;
     mx.text(room, txn, body)?;
     Ok(())
+}
+
+fn announce_post(an: &Announce, body: Value) -> Result<Value> {
+    // sending to everyone takes a while
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(900)).build();
+    let token = read_secret(&an.token_file)?;
+    match agent.post(&an.url).set("Authorization", &format!("Bearer {token}")).send_json(body) {
+        Ok(r) => Ok(r.into_json()?),
+        Err(ureq::Error::Status(code, r)) => bail!("HTTP {code}: {}", r.into_string().unwrap_or_default()),
+        Err(e) => bail!("{e}"),
+    }
+}
+
+fn announce_count(an: &Announce) -> Result<String> {
+    let token = read_secret(&an.token_file)?;
+    let v: Value = ureq::get(&an.url).set("Authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(30)).call()?.into_json()?;
+    Ok(format!("would reach {} people", v["people"]))
 }
 
 // ---------- timer ----------
@@ -643,6 +697,57 @@ impl Run<'_> {
         Ok(true)
     }
 
+    /// One post to everyone, then one by one to whoever it failed for.
+    /// Progress items: "everyone", "retry:USER", "ok:USER".
+    fn announce(&self, an: &Announce, body: &str) -> Result<bool> {
+        const CH: &str = "announce";
+        let (mut done, complete) = self.done(CH);
+        if complete {
+            return Ok(true);
+        }
+        if !self.claim(CH)? {
+            log("announce: another runner is sending");
+            return Ok(false);
+        }
+        let r = (|| -> Result<bool> {
+            if !done.iter().any(|d| d == "everyone") {
+                let v = announce_post(an, json!({"text": body}))?;
+                done.push("everyone".into());
+                for f in v["failed"].as_array().into_iter().flatten() {
+                    if let Some(u) = f["user"].as_str() {
+                        done.push(format!("retry:{u}"));
+                    }
+                }
+                self.mark(CH, &done, false)?;
+                log(&format!("announce: sent to {} people", v["sent"]));
+            }
+            let retry: Vec<String> = done.iter().filter_map(|d| d.strip_prefix("retry:").map(String::from)).collect();
+            let mut left = 0;
+            for u in retry {
+                if done.iter().any(|d| *d == format!("ok:{u}")) {
+                    continue;
+                }
+                match announce_post(an, json!({"text": body, "to": u})) {
+                    Ok(v) if v["failed"].as_array().map_or(true, |f| f.is_empty()) => {
+                        done.push(format!("ok:{u}"));
+                        self.mark(CH, &done, false)?;
+                        log(&format!("announce: sent to {u}"));
+                    }
+                    Ok(v) => { left += 1; log(&format!("announce: {u}: {}", v["failed"])) }
+                    Err(e) => { left += 1; log(&format!("announce: {u}: {e:#}")) }
+                }
+            }
+            if left > 0 {
+                bail!("announce: {left} people not reached yet, will retry");
+            }
+            self.mark(CH, &done, true)?;
+            Ok(true)
+        })();
+        self.release(CH);
+        r
+    }
+
+    /// Ok(true) when every channel is complete.
     fn fire(&self) -> Result<bool> {
         let c = self.c;
         let ck = self.checkin;
@@ -664,6 +769,13 @@ impl Run<'_> {
                 let owners: Vec<String> = c.accounts.iter().map(|x| x.owner.clone()).collect();
                 let users = recipients(&acct.mx, a, &owners)?;
                 self.channel("dm-all", users, |u| dm(&acct.mx, u, &format!("deadman-{ck}-dm-{u}"), &body))
+            })());
+        }
+
+        if let Some(an) = &c.announce {
+            note((|| {
+                let body = read_msg(c, "announce.txt")?;
+                self.announce(an, &body)
             })());
         }
 
@@ -904,6 +1016,10 @@ fn cmd_check(c: &Config) -> Result<()> {
         }
         step("dm-all.txt", read_msg(c, "dm-all.txt").map(|s| format!("{} chars", s.len())));
     }
+    if let Some(an) = &c.announce {
+        step("announce", announce_count(an));
+        step("announce.txt", read_msg(c, "announce.txt").map(|s| format!("{} chars", s.len())));
+    }
     if let Some(m) = &c.matrix_room {
         for x in &accts {
             step(&format!("matrix room via {}", x.name), x.mx.enter(&m.room).map(|id| format!("in {id}")));
@@ -927,6 +1043,11 @@ fn cmd_test(c: &Config) -> Result<()> {
             println!("dm-all test DM sent to {}", x.owner);
         }
     }
+    if let Some(an) = &c.announce {
+        let owner = &accts[0].owner;
+        announce_post(an, json!({"text": format!("[TEST] {}", read_msg(c, "announce.txt")?), "to": owner}))?;
+        println!("announce test sent to {owner}");
+    }
     if c.matrix_room.is_some() {
         let body = format!("[TEST, would go to the Matrix room]\n{}", read_msg(c, "matrix-room.txt")?);
         for x in &accts {
@@ -944,7 +1065,7 @@ fn cmd_test(c: &Config) -> Result<()> {
 
 fn cmd_setup_room(c: &Config, name: &str) -> Result<()> {
     let a = c.accounts.iter().find(|a| a.name == name).ok_or(anyhow!("no account named {name}"))?;
-    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?)?;
+    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?, a.connect_to.as_deref())?;
     let invite: Vec<&str> = if mx.me == a.owner { vec![] } else { vec![a.owner.as_str()] };
     let v = mx.req("POST", "/createRoom", Some(json!({
         "name": "deadman",

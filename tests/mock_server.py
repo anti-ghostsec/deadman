@@ -4,7 +4,7 @@ Usage: mock_server.py NAME PORT BOT_USER LOGFILE [--smtp PORT] [--admin]
 Writing "1" to the file down-NAME (in the working directory) makes every
 request fail with HTTP 502. GET /test/owner_says posts a message as the owner.
 """
-import json, socketserver, sys, threading, time
+import json, pathlib, socketserver, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
@@ -83,6 +83,18 @@ class H(BaseHTTPRequestHandler):
             return self.j(502, {"error": "down"})
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.j(401, {"errcode": "M_UNKNOWN_TOKEN"})
+        if u.path == "/announce":
+            if m == "GET":
+                return self.j(200, {"people": 3})
+            b = self.body()
+            if b.get("to"):
+                log(f"ANNOUNCE to {b['to']}: {b['text'][:40]!r}")
+                return self.j(200, {"sent": 1, "failed": []})
+            log(f"ANNOUNCE everyone: {b['text'][:40]!r}")
+            # the first send to everyone misses one person, so retries get tested
+            first = not (pathlib.Path(f"announced-{NAME}").exists())
+            pathlib.Path(f"announced-{NAME}").write_text("1")
+            return self.j(200, {"sent": 2, "failed": [{"user": f"@bob:{NAME}", "error": "x"}] if first else []})
         p = u.path.replace("/_matrix/client/v3", "")
         parts = [unquote(x) for x in p.split("/")[1:]]
         if p == "/account/whoami":
