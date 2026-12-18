@@ -1,0 +1,106 @@
+# deadman
+
+A dead man's switch for Matrix and email. If you stop checking in for 3 days,
+or a day before your server's paid time runs out if that comes first, it sends
+messages you wrote in advance:
+
+- a DM to every user of your homeserver (and the same usernames on other
+  servers, if you list them)
+- a post in one Matrix room
+- an email to each address on a list, one by one
+
+## Checking in
+
+Send any message in a private `deadman` control room, from any device. There
+is one on each homeserver you configure, and a message in any of them counts.
+Reactions and edits count too. At 24 hours and 6 hours before the deadline it
+posts a warning in every control room (mentioning you) and emails you.
+
+## How it stays reliable
+
+- The same binary runs every 15 minutes from a systemd timer on two machines,
+  for example a VPS and a home PC. Either one can do all the sending alone.
+- It uses an account on two or more homeservers, ideally not hosted on the same
+  machine. Check-ins and progress are stored as room state
+  (`deadman.switch`), and each run copies them into every control room it can
+  reach. If one homeserver or machine dies, the other runner still has the
+  timer and sends the room post through the remaining account.
+- The VPS paid-until date is part of the deadline: messages go out a day before
+  it if that is sooner, but never sooner than 2 days after a check-in.
+  Warnings say when this is happening. Run `deadman expires DATE` after
+  renewing.
+- A runner claims a channel before sending, and every recipient is recorded
+  as it goes out, so nothing is sent twice and a crash halfway resumes where
+  it stopped. Matrix sends use fixed transaction IDs, so a retried request
+  doesn't post a second copy.
+- Everything is marked as done only once every channel has finished. A run
+  that fails retries 15 minutes later, for as long as it takes.
+- A runner that reaches no homeserver at all never sends early. At the
+  deadline worked out from the last check-in it saw, it sends the email from
+  its own record (`offline_grace_days` adds a delay).
+- The timer is `Persistent=true`, so a machine that was off runs the check as
+  soon as it boots.
+
+What it can't cover: if every machine running it is off, nothing is sent.
+
+## Accounts
+
+Each `[[account]]` needs an access token. Any account works, including your own
+(everything deadman sends carries a `deadman.switch` key and never counts as a
+check-in).
+
+The `[dm_all]` account must be a server admin, because it lists users with
+`!admin users list-users` in the admin room. On conduit-family servers
+(conduwuit, tuwunel) the server's own bot can be used: it can only sign in
+while `emergency_password` is set in the server config, so that must stay set
+for as long as deadman uses it. Treat that password as full control of the
+server.
+
+## Commands
+
+```
+deadman setup-room NAME   create the control room for account NAME (prints its ID)
+deadman check             test every part without sending anything
+deadman test              send every message to the owner only
+deadman arm               start the timer (now counts as a check-in)
+deadman disarm            stop it
+deadman status            time since the last check-in and time left
+deadman expires DATE      set the VPS paid-until date (YYYY-MM-DD) everywhere
+deadman run               what the timer runs
+```
+
+All take `-c /path/to/config.toml` (default `/etc/deadman/config.toml`).
+
+## Install
+
+```
+cargo build --release
+cp target/release/deadman deploy/
+sudo sh deploy/install.sh
+```
+
+Then fill in `/etc/deadman/config.toml` (see `deploy/config.example.toml`;
+`runner` must differ per machine), the three message files, the token files
+and the SMTP password file, and run `sudo -u deadman deadman check`.
+
+## Message files
+
+`dm-all.txt` and `matrix-room.txt` are plain text. `email.txt` starts with
+`Subject: ...`, then a blank line, then the body. A file still containing
+"WRITE YOUR" counts as unwritten, and `check` fails on it.
+
+## Tests
+
+```
+cargo build --release
+python3 tests/run_tests.py
+```
+
+Runs the real binary against two fake homeservers and a fake SMTP server with
+the timeout shrunk to seconds: warnings, check-ins on either server, two
+runners firing at once, a homeserver dying before the deadline, SMTP failing
+and recovering, both homeservers down, disarming, and the expiry date.
+
+## License
+
+MIT

@@ -1,0 +1,17 @@
+[package]
+name = "deadman"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Dead man's switch for Matrix and email"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "2", features = ["json"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "rustls-tls"] }
+
+[profile.release]
+strip = true

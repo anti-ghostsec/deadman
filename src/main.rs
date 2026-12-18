@@ -1,0 +1,949 @@
+//! deadman: sends prepared messages if the owner stops checking in.
+//!
+//! Check-ins are any message the owner sends in a control room. There can be a
+//! control room on several homeservers (one account each; it may be the
+//! owner's own account, since everything the tool sends is marked). Every runner
+//! copies the newest check-in and all sending progress into every control room
+//! it can reach, so the VPS and the home PC share one timer, never send twice,
+//! and either can finish the job alone even if one homeserver is gone.
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::PathBuf,
+    thread::sleep,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const STATE_TYPE: &str = "deadman.switch";
+/// Key added to every message this tool sends, so its own messages never
+/// count as check-ins when it runs as the owner's account.
+const MARK: &str = "deadman.switch";
+const DAY_MS: i64 = 86_400_000;
+const CLAIM_MS: i64 = 20 * 60_000;
+
+// ---------- config ----------
+
+#[derive(Deserialize)]
+struct Config {
+    runner: String,
+    #[serde(rename = "account")]
+    accounts: Vec<AcctCfg>,
+    #[serde(default = "d_timeout")]
+    timeout_days: f64,
+    #[serde(default = "d_warn")]
+    warn_days_left: Vec<f64>,
+    /// Extra days past the deadline before a runner that reaches no
+    /// homeserver at all sends the email from its own record.
+    #[serde(default)]
+    offline_grace_days: f64,
+    /// Date the VPS runs out (YYYY-MM-DD, UTC). `deadman expires` overrides it.
+    expires: Option<String>,
+    #[serde(default = "d_one")]
+    expiry_margin_days: f64,
+    /// Never fire sooner than this after a check-in, even near expiry.
+    #[serde(default = "d_two")]
+    min_silence_days: f64,
+    messages_dir: PathBuf,
+    state_file: PathBuf,
+    dm_all: Option<DmAll>,
+    matrix_room: Option<MatrixRoom>,
+    email: Option<Email>,
+}
+fn d_timeout() -> f64 { 3.0 }
+fn d_warn() -> Vec<f64> { vec![1.0, 0.25] }
+fn d_one() -> f64 { 1.0 }
+fn d_two() -> f64 { 2.0 }
+
+#[derive(Deserialize)]
+struct AcctCfg {
+    name: String,
+    homeserver: String,
+    token_file: PathBuf,
+    control_room: String,
+    /// The owner's account on this homeserver.
+    owner: String,
+}
+
+#[derive(Deserialize)]
+struct DmAll {
+    /// Name of the [[account]] that is an admin on its homeserver
+    /// (the server's own bot works, see README).
+    account: String,
+    admin_room: String,
+    #[serde(default)]
+    also_servers: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MatrixRoom {
+    room: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct Email {
+    host: String,
+    port: u16,
+    security: String,
+    #[serde(default)]
+    accept_invalid_certs: bool,
+    username: String,
+    password_file: PathBuf,
+    from: String,
+    to: Vec<String>,
+    owner_email: String,
+}
+
+fn load_config(path: &str) -> Result<Config> {
+    let s = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let c: Config = toml::from_str(&s)?;
+    if c.accounts.is_empty() {
+        bail!("config needs at least one [[account]]");
+    }
+    Ok(c)
+}
+
+fn read_secret(p: &PathBuf) -> Result<String> {
+    Ok(fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?.trim().to_string())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+}
+fn days(ms: i64) -> f64 { ms as f64 / DAY_MS as f64 }
+fn dms(d: f64) -> i64 { (d * DAY_MS as f64) as i64 }
+fn log(msg: &str) { eprintln!("[deadman] {msg}"); }
+
+/// "YYYY-MM-DD" -> ms at 00:00 UTC that day.
+fn parse_date(s: &str) -> Result<i64> {
+    let p: Vec<i64> = s.trim().split('-').map(|x| x.parse()).collect::<Result<_, _>>()
+        .map_err(|_| anyhow!("bad date {s}, want YYYY-MM-DD"))?;
+    let [y, m, d] = p[..] else { bail!("bad date {s}, want YYYY-MM-DD") };
+    // days from civil (Howard Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Ok((era * 146097 + doe - 719468) * DAY_MS)
+}
+
+fn fmt_date(ms: i64) -> String {
+    let z = ms.div_euclid(DAY_MS) + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+// ---------- matrix ----------
+
+struct Mx {
+    base: String,
+    token: String,
+    agent: ureq::Agent,
+    me: String,
+}
+
+fn enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+impl Mx {
+    fn new(base: &str, token: String) -> Result<Mx> {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+        let mut mx = Mx { base: base.trim_end_matches('/').to_string(), token, agent, me: String::new() };
+        let who = mx.req("GET", "/account/whoami", None)?;
+        mx.me = who["user_id"].as_str().ok_or(anyhow!("whoami: no user_id"))?.to_string();
+        Ok(mx)
+    }
+
+    fn req_opt(&self, method: &str, path: &str, body: Option<Value>) -> Result<Option<Value>> {
+        let url = format!("{}/_matrix/client/v3{}", self.base, path);
+        let r = self.agent.request(method, &url).set("Authorization", &format!("Bearer {}", self.token));
+        let res = match body {
+            Some(b) => r.send_json(b),
+            None => r.call(),
+        };
+        match res {
+            Ok(resp) => Ok(Some(resp.into_json()?)),
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(code, resp)) => {
+                bail!("{method} {path}: HTTP {code}: {}", resp.into_string().unwrap_or_default())
+            }
+            Err(e) => bail!("{method} {path}: {e}"),
+        }
+    }
+
+    fn req(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        self.req_opt(method, path, body)?.ok_or_else(|| anyhow!("{method} {path}: not found"))
+    }
+
+    fn resolve(&self, room: &str) -> Result<String> {
+        if room.starts_with('#') {
+            let v = self.req("GET", &format!("/directory/room/{}", enc(room)), None)?;
+            Ok(v["room_id"].as_str().ok_or(anyhow!("alias {room} has no room_id"))?.to_string())
+        } else {
+            Ok(room.to_string())
+        }
+    }
+
+    fn join(&self, room: &str) -> Result<String> {
+        let v = self.req("POST", &format!("/join/{}", enc(room)), Some(json!({})))?;
+        Ok(v["room_id"].as_str().unwrap_or(room).to_string())
+    }
+
+    fn send(&self, room: &str, txn: &str, mut content: Value) -> Result<String> {
+        content[MARK] = json!(true);
+        let v = self.req("PUT", &format!("/rooms/{}/send/m.room.message/{}", enc(room), enc(txn)), Some(content))?;
+        Ok(v["event_id"].as_str().unwrap_or("").to_string())
+    }
+
+    fn text(&self, room: &str, txn: &str, body: &str) -> Result<String> {
+        self.send(room, txn, json!({"msgtype": "m.text", "body": body}))
+    }
+
+    fn get_state(&self, room: &str, key: &str) -> Result<Option<Value>> {
+        self.req_opt("GET", &format!("/rooms/{}/state/{}/{}", enc(room), STATE_TYPE, enc(key)), None)
+    }
+
+    fn put_state(&self, room: &str, key: &str, content: Value) -> Result<()> {
+        self.req("PUT", &format!("/rooms/{}/state/{}/{}", enc(room), STATE_TYPE, enc(key)), Some(content))?;
+        Ok(())
+    }
+
+    fn messages(&self, room: &str, from: Option<&str>, limit: u32) -> Result<Value> {
+        let mut p = format!("/rooms/{}/messages?dir=b&limit={limit}", enc(room));
+        if let Some(f) = from {
+            p.push_str(&format!("&from={}", enc(f)));
+        }
+        self.req("GET", &p, None)
+    }
+
+    fn latest_from(&self, room: &str, user: &str) -> Result<Option<i64>> {
+        let mut from: Option<String> = None;
+        for _ in 0..50 {
+            let v = self.messages(room, from.as_deref(), 100)?;
+            let chunk = v["chunk"].as_array().cloned().unwrap_or_default();
+            for ev in &chunk {
+                let ours = ev.get("state_key").is_some()
+                    || ev["type"].as_str().is_some_and(|t| t.starts_with(STATE_TYPE))
+                    || ev["content"][MARK].as_bool() == Some(true);
+                if ev["sender"].as_str() == Some(user) && !ours {
+                    return Ok(ev["origin_server_ts"].as_i64());
+                }
+            }
+            match v["end"].as_str() {
+                Some(e) if !chunk.is_empty() => from = Some(e.to_string()),
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct Acct {
+    name: String,
+    owner: String,
+    mx: Mx,
+    room: String,
+}
+
+fn connect_one(a: &AcctCfg) -> Result<Acct> {
+    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?)?;
+    let room = mx.resolve(&a.control_room)?;
+    Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), mx, room })
+}
+
+/// Every account that answers. Errors are logged.
+fn connect_all(c: &Config) -> Vec<Acct> {
+    let mut v = Vec::new();
+    for a in &c.accounts {
+        match connect_one(a) {
+            Ok(x) => v.push(x),
+            Err(e) => log(&format!("account {}: unreachable: {e:#}", a.name)),
+        }
+    }
+    v
+}
+
+// ---------- shared state across all reachable control rooms ----------
+
+struct Shared<'a> {
+    accts: &'a [Acct],
+}
+
+impl Shared<'_> {
+    fn get_all(&self, key: &str) -> Vec<Value> {
+        self.accts.iter().filter_map(|a| a.mx.get_state(&a.room, key).ok().flatten()).collect()
+    }
+
+    fn put_all(&self, key: &str, v: Value) -> Result<()> {
+        let mut ok = false;
+        for a in self.accts {
+            match a.mx.put_state(&a.room, key, v.clone()) {
+                Ok(()) => ok = true,
+                Err(e) => log(&format!("account {}: writing {key}: {e:#}", a.name)),
+            }
+        }
+        if ok { Ok(()) } else { bail!("could not write {key} anywhere") }
+    }
+
+    /// Newest (by `at`) of a state that every writer stamps.
+    fn newest(&self, key: &str) -> Option<Value> {
+        self.get_all(key).into_iter().filter(|v| v["at"].is_i64()).max_by_key(|v| v["at"].as_i64().unwrap())
+    }
+
+    fn post_all(&self, txn: &str, body: &str, mention: bool) {
+        for a in self.accts {
+            let mut content = json!({"msgtype": "m.text", "body": body.replace("{owner}", &a.owner)});
+            if mention {
+                content["m.mentions"] = json!({"user_ids": [a.owner]});
+            }
+            if let Err(e) = a.mx.send(&a.room, txn, content) {
+                log(&format!("account {}: posting: {e:#}", a.name));
+            }
+        }
+    }
+}
+
+// ---------- local state ----------
+
+#[derive(serde::Serialize, Deserialize, Default)]
+struct Local {
+    last_checkin_ms: i64,
+    armed: bool,
+    expires_ms: Option<i64>,
+    email_for_checkin: i64,
+    email_done: Vec<String>,
+}
+
+fn load_local(c: &Config) -> Local {
+    fs::read_to_string(&c.state_file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_local(c: &Config, l: &Local) {
+    if let Some(d) = c.state_file.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let tmp = c.state_file.with_extension("tmp");
+    if fs::write(&tmp, serde_json::to_string_pretty(l).unwrap()).is_ok() {
+        let _ = fs::rename(&tmp, &c.state_file);
+    }
+}
+
+// ---------- messages ----------
+
+fn read_msg(c: &Config, name: &str) -> Result<String> {
+    let p = c.messages_dir.join(name);
+    let s = fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+    let s = s.trim().to_string();
+    if s.is_empty() || s.contains("WRITE YOUR") {
+        bail!("{} has not been written yet", p.display());
+    }
+    Ok(s)
+}
+
+fn read_email(c: &Config) -> Result<(String, String)> {
+    let s = read_msg(c, "email.txt")?;
+    let (first, rest) = s.split_once('\n').unwrap_or((&s, ""));
+    let subject = first.strip_prefix("Subject:").ok_or(anyhow!("email.txt must start with 'Subject:'"))?;
+    Ok((subject.trim().to_string(), rest.trim().to_string()))
+}
+
+// ---------- email ----------
+
+fn smtp(e: &Email) -> Result<lettre::SmtpTransport> {
+    use lettre::transport::smtp::{authentication::Credentials, client::{Tls, TlsParameters}};
+    let tls = TlsParameters::builder(e.host.clone()).dangerous_accept_invalid_certs(e.accept_invalid_certs).build()?;
+    let tls = match e.security.as_str() {
+        "starttls" => Tls::Required(tls),
+        "tls" => Tls::Wrapper(tls),
+        "none" => Tls::None,
+        s => bail!("email.security must be starttls, tls or none, not {s}"),
+    };
+    Ok(lettre::SmtpTransport::builder_dangerous(&e.host)
+        .port(e.port)
+        .tls(tls)
+        .credentials(Credentials::new(e.username.clone(), read_secret(&e.password_file)?))
+        .timeout(Some(Duration::from_secs(60)))
+        .build())
+}
+
+fn send_email(e: &Email, to: &str, subject: &str, body: &str) -> Result<()> {
+    use lettre::{message::header::ContentType, Message, Transport};
+    let msg = Message::builder()
+        .from(e.from.parse()?)
+        .to(to.parse()?)
+        .subject(subject)
+        .header(ContentType::TEXT_PLAIN)
+        .body(body.to_string())?;
+    smtp(e)?.send(&msg)?;
+    Ok(())
+}
+
+fn email_check(e: &Email) -> Result<()> {
+    if smtp(e)?.test_connection()? { Ok(()) } else { bail!("SMTP server did not answer") }
+}
+
+// ---------- users to DM ----------
+
+fn list_users(mx: &Mx, a: &DmAll) -> Result<Vec<String>> {
+    let room = mx.resolve(&a.admin_room)?;
+    let txn = format!("deadman-list-{}", now_ms());
+    let my_event = mx.text(&room, &txn, "!admin users list-users")?;
+    for _ in 0..30 {
+        sleep(Duration::from_secs(2));
+        let v = mx.messages(&room, None, 30)?;
+        for ev in v["chunk"].as_array().cloned().unwrap_or_default() {
+            if ev["event_id"].as_str() == Some(&my_event) {
+                break;
+            }
+            let body = ev["content"]["body"].as_str().unwrap_or("");
+            // no sender check: the server's own bot sends the command and the reply
+            if body.contains("local user account(s)") {
+                return Ok(body
+                    .split_whitespace()
+                    .filter(|w| w.starts_with('@') && w.contains(':'))
+                    .map(|w| w.trim_matches('`').to_string())
+                    .collect());
+            }
+        }
+    }
+    bail!("no reply to '!admin users list-users' in {} (is the bot an admin?)", a.admin_room)
+}
+
+fn recipients(mx: &Mx, a: &DmAll, owners: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let skip = |u: &str| {
+        u == mx.me || owners.iter().any(|o| o == u) || a.exclude.iter().any(|x| x == u)
+            || u.starts_with("@conduit:") || u.starts_with("@tuwunel:")
+    };
+    for u in list_users(mx, a)? {
+        if skip(&u) {
+            continue;
+        }
+        let local = u.trim_start_matches('@').split(':').next().unwrap_or("").to_string();
+        out.push(u);
+        for s in &a.also_servers {
+            let alt = format!("@{local}:{s}");
+            if !out.contains(&alt) && !skip(&alt) {
+                out.push(alt);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn dm(mx: &Mx, user: &str, txn: &str, body: &str) -> Result<()> {
+    let v = mx.req("POST", "/createRoom",
+        Some(json!({"preset": "trusted_private_chat", "is_direct": true, "invite": [user]})))?;
+    let room = v["room_id"].as_str().ok_or(anyhow!("createRoom: no room_id"))?;
+    mx.text(room, txn, body)?;
+    Ok(())
+}
+
+// ---------- timer ----------
+
+struct Timer {
+    checkin: i64,
+    deadline: i64,
+    expires: Option<i64>,
+}
+
+fn timer(c: &Config, checkin: i64, expires: Option<i64>) -> Timer {
+    let mut deadline = checkin + dms(c.timeout_days);
+    if let Some(x) = expires {
+        let early = x - dms(c.expiry_margin_days);
+        if early < deadline {
+            deadline = early.max(checkin + dms(c.min_silence_days));
+        }
+    }
+    Timer { checkin, deadline, expires }
+}
+
+fn config_expiry(c: &Config) -> Result<Option<i64>> {
+    c.expires.as_deref().map(parse_date).transpose()
+}
+
+/// Newest check-in seen anywhere: owner events, the shared record, arming, local memory.
+fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<(i64, Option<i64>)>> {
+    let armed = sh.newest("armed");
+    let Some(armed) = armed else { return Ok(None) };
+    if armed["armed"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    let mut ck = armed["at"].as_i64().unwrap_or(0).max(local.last_checkin_ms);
+    for a in sh.accts {
+        match a.mx.latest_from(&a.room, &a.owner) {
+            Ok(Some(t)) => ck = ck.max(t),
+            Ok(None) => {}
+            Err(e) => log(&format!("account {}: reading check-ins: {e:#}", a.name)),
+        }
+    }
+    for v in sh.get_all("checkin") {
+        ck = ck.max(v["ts"].as_i64().unwrap_or(0));
+    }
+    let expires = match sh.newest("expires") {
+        Some(v) => v["ms"].as_i64(),
+        None => config_expiry(c)?,
+    };
+    Ok(Some((ck, expires)))
+}
+
+// ---------- sending ----------
+
+struct Run<'a> {
+    c: &'a Config,
+    sh: &'a Shared<'a>,
+    checkin: i64,
+}
+
+impl Run<'_> {
+    fn done(&self, ch: &str) -> (Vec<String>, bool) {
+        let mut items: Vec<String> = Vec::new();
+        let mut complete = false;
+        for s in self.sh.get_all(&format!("sent-{ch}")) {
+            if s["for_checkin"].as_i64() != Some(self.checkin) {
+                continue;
+            }
+            complete |= s["complete"].as_bool() == Some(true);
+            for v in s["items"].as_array().cloned().unwrap_or_default() {
+                if let Some(x) = v.as_str() {
+                    if !items.iter().any(|i| i == x) {
+                        items.push(x.to_string());
+                    }
+                }
+            }
+        }
+        (items, complete)
+    }
+
+    fn mark(&self, ch: &str, items: &[String], complete: bool) -> Result<()> {
+        self.sh.put_all(&format!("sent-{ch}"),
+            json!({"for_checkin": self.checkin, "items": items, "complete": complete, "by": self.c.runner, "ts": now_ms()}))
+    }
+
+    fn claim(&self, ch: &str) -> Result<bool> {
+        let key = format!("claim-{ch}");
+        for s in self.sh.get_all(&key) {
+            let other = s["by"].as_str() != Some(&self.c.runner);
+            let fresh = now_ms() - s["ts"].as_i64().unwrap_or(0) < CLAIM_MS;
+            if other && fresh && s["for_checkin"].as_i64() == Some(self.checkin) {
+                return Ok(false);
+            }
+        }
+        self.sh.put_all(&key, json!({"by": self.c.runner, "ts": now_ms(), "for_checkin": self.checkin}))?;
+        sleep(Duration::from_secs(3));
+        Ok(self.sh.get_all(&key).iter().all(|s| {
+            s["by"].as_str() == Some(&self.c.runner) || s["for_checkin"].as_i64() != Some(self.checkin)
+        }))
+    }
+
+    fn release(&self, ch: &str) {
+        let _ = self.sh.put_all(&format!("claim-{ch}"), json!({}));
+    }
+
+    /// Ok(true) once every item has gone out; Ok(false) if another runner holds it.
+    fn channel<F>(&self, ch: &str, items: Vec<String>, mut send: F) -> Result<bool>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        let (mut done, complete) = self.done(ch);
+        if complete {
+            return Ok(true);
+        }
+        if !self.claim(ch)? {
+            log(&format!("{ch}: another runner is sending"));
+            return Ok(false);
+        }
+        let mut failed = 0;
+        for it in &items {
+            if done.contains(it) {
+                continue;
+            }
+            match send(it) {
+                Ok(()) => {
+                    done.push(it.clone());
+                    self.mark(ch, &done, false)?;
+                    log(&format!("{ch}: sent to {it}"));
+                }
+                Err(e) => {
+                    failed += 1;
+                    log(&format!("{ch}: {it}: {e:#}"));
+                }
+            }
+        }
+        if failed == 0 {
+            self.mark(ch, &done, true)?;
+        }
+        self.release(ch);
+        if failed > 0 {
+            bail!("{ch}: {failed} failed, will retry next run");
+        }
+        Ok(true)
+    }
+
+    fn fire(&self) -> Result<bool> {
+        let c = self.c;
+        let ck = self.checkin;
+        let mut errors = Vec::new();
+        let mut all = true;
+        let mut note = |r: Result<bool>| match r {
+            Ok(d) => all &= d,
+            Err(e) => errors.push(format!("{e:#}")),
+        };
+
+        if let Some(a) = &c.dm_all {
+            note((|| {
+                if self.done("dm-all").1 {
+                    return Ok(true);
+                }
+                let acct = self.sh.accts.iter().find(|x| x.name == a.account)
+                    .ok_or(anyhow!("dm-all: account {} unreachable", a.account))?;
+                let body = read_msg(c, "dm-all.txt")?;
+                let owners: Vec<String> = c.accounts.iter().map(|x| x.owner.clone()).collect();
+                let users = recipients(&acct.mx, a, &owners)?;
+                self.channel("dm-all", users, |u| dm(&acct.mx, u, &format!("deadman-{ck}-dm-{u}"), &body))
+            })());
+        }
+
+        if let Some(m) = &c.matrix_room {
+            note((|| {
+                let body = read_msg(c, "matrix-room.txt")?;
+                self.channel("matrix-room", vec![m.room.clone()], |room| {
+                    // any account that can get in will do
+                    let mut last = anyhow!("no account reachable");
+                    for a in self.sh.accts {
+                        match a.mx.join(room).and_then(|id| a.mx.text(&id, &format!("deadman-{ck}-room"), &body)) {
+                            Ok(_) => return Ok(()),
+                            Err(e) => last = anyhow!("via {}: {e:#}", a.name),
+                        }
+                    }
+                    Err(last)
+                })
+            })());
+        }
+
+        if let Some(e) = &c.email {
+            note((|| {
+                let (subject, body) = read_email(c)?;
+                self.channel("email", e.to.clone(), |to| send_email(e, to, &subject, &body))
+            })());
+        }
+
+        if !errors.is_empty() {
+            bail!(errors.join("\n"));
+        }
+        if all {
+            self.sh.put_all("fired", json!({"for_checkin": ck, "ts": now_ms(), "by": c.runner}))?;
+        }
+        Ok(all)
+    }
+}
+
+// ---------- commands ----------
+
+fn cmd_run(c: &Config) -> Result<()> {
+    let mut local = load_local(c);
+    let accts = connect_all(c);
+    if accts.is_empty() {
+        return offline(c, &mut local);
+    }
+    let sh = Shared { accts: &accts };
+    let Some((checkin, expires)) = gather(c, &sh, &local)? else {
+        log("not armed");
+        local.armed = false;
+        save_local(c, &local);
+        return Ok(());
+    };
+
+    // spread the newest check-in and expiry to every homeserver we reach
+    for a in &accts {
+        let have = a.mx.get_state(&a.room, "checkin").ok().flatten().and_then(|v| v["ts"].as_i64()).unwrap_or(0);
+        if have < checkin {
+            let _ = a.mx.put_state(&a.room, "checkin", json!({"ts": checkin}));
+        }
+    }
+    local.armed = true;
+    local.last_checkin_ms = checkin;
+    local.expires_ms = expires;
+    for s in sh.get_all("sent-email") {
+        if s["for_checkin"].as_i64() == Some(checkin) {
+            local.email_for_checkin = checkin;
+            for v in s["items"].as_array().cloned().unwrap_or_default() {
+                if let Some(x) = v.as_str() {
+                    if !local.email_done.iter().any(|d| d == x) {
+                        local.email_done.push(x.to_string());
+                    }
+                }
+            }
+        }
+    }
+    save_local(c, &local);
+
+    let t = timer(c, checkin, expires);
+    let left = t.deadline - now_ms();
+    log(&format!("last check-in {:.2} days ago, {:.2} days left (via {})",
+        days(now_ms() - checkin), days(left), accts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")));
+
+    if left > 0 {
+        warn(c, &sh, &t, left)?;
+        return Ok(());
+    }
+    if sh.get_all("fired").iter().any(|f| f["for_checkin"].as_i64() == Some(checkin)) {
+        log("already sent everything for this check-in");
+        return Ok(());
+    }
+    log("deadline reached: sending messages");
+    let run = Run { c, sh: &sh, checkin };
+    let res = run.fire();
+    if let Ok(true) = res {
+        sh.post_all(&format!("deadman-done-{checkin}"), "Deadman switch: all messages sent.", false);
+        if let Some(e) = &c.email {
+            local.email_for_checkin = checkin;
+            local.email_done = e.to.clone();
+            save_local(c, &local);
+        }
+    }
+    res.map(|_| ())
+}
+
+fn warn(c: &Config, sh: &Shared, t: &Timer, left: i64) -> Result<()> {
+    let mut levels = c.warn_days_left.clone();
+    levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let Some(level) = levels.iter().find(|w| days(left) <= **w) else { return Ok(()) };
+    let key = format!("warn-{level}");
+    if sh.get_all(&key).iter().any(|s| s["for_checkin"].as_i64() == Some(t.checkin)) {
+        return Ok(());
+    }
+    let mut text = format!(
+        "{{owner}}: deadman switch. Last check-in {:.1} days ago. The messages go out in {:.1} days ({} UTC). Send any message here to reset it.",
+        days(now_ms() - t.checkin), days(left), fmt_date(t.deadline)
+    );
+    if let Some(x) = t.expires {
+        if t.deadline < t.checkin + dms(c.timeout_days) {
+            text.push_str(&format!(
+                " This is early because the VPS expires on {}. After renewing, run: deadman expires NEW-DATE",
+                fmt_date(x)
+            ));
+        }
+    }
+    sh.post_all(&format!("deadman-warn-{}-{level}", t.checkin), &text, true);
+    if let Some(e) = &c.email {
+        let plain = text.replace("{owner}", "Hi");
+        if let Err(err) = send_email(e, &e.owner_email, "Deadman switch: please check in", &plain) {
+            log(&format!("warning email failed: {err:#}"));
+        }
+    }
+    sh.put_all(&key, json!({"for_checkin": t.checkin, "ts": now_ms()}))?;
+    log(&format!("sent warning ({level} days)"));
+    Ok(())
+}
+
+/// No homeserver answers. Sends the email from this machine's own record once
+/// that record's deadline (plus offline_grace_days) has passed.
+fn offline(c: &Config, local: &mut Local) -> Result<()> {
+    log("no homeserver reachable");
+    let Some(e) = &c.email else { bail!("no homeserver reachable") };
+    if !local.armed || local.last_checkin_ms == 0 {
+        bail!("no homeserver reachable (and never armed here)");
+    }
+    let expires = local.expires_ms.or(config_expiry(c)?);
+    let t = timer(c, local.last_checkin_ms, expires);
+    let left = t.deadline + dms(c.offline_grace_days) - now_ms();
+    if left > 0 {
+        bail!("no homeserver reachable; offline email in {:.2} days if nothing changes", days(left));
+    }
+    if local.email_for_checkin < local.last_checkin_ms {
+        local.email_for_checkin = local.last_checkin_ms;
+        local.email_done.clear();
+    }
+    let (subject, body) = read_email(c)?;
+    let mut failed = 0;
+    for to in e.to.clone() {
+        if local.email_done.contains(&to) {
+            continue;
+        }
+        match send_email(e, &to, &subject, &body) {
+            Ok(()) => {
+                local.email_done.push(to.clone());
+                save_local(c, local);
+                log(&format!("email (offline): sent to {to}"));
+            }
+            Err(x) => {
+                failed += 1;
+                log(&format!("email (offline): {to}: {x:#}"));
+            }
+        }
+    }
+    if failed > 0 { bail!("{failed} emails failed, will retry") } else { Ok(()) }
+}
+
+fn need(c: &Config) -> Result<Vec<Acct>> {
+    let a = connect_all(c);
+    if a.is_empty() { bail!("no homeserver reachable") } else { Ok(a) }
+}
+
+fn cmd_status(c: &Config) -> Result<()> {
+    let accts = need(c)?;
+    let sh = Shared { accts: &accts };
+    for a in &accts {
+        println!("{}: {} in {}", a.name, a.mx.me, a.room);
+    }
+    match gather(c, &sh, &load_local(c))? {
+        None => println!("NOT ARMED"),
+        Some((ck, x)) => {
+            let t = timer(c, ck, x);
+            println!("armed. last check-in {:.2} days ago. messages go out in {:.2} days ({} UTC)",
+                days(now_ms() - ck), days(t.deadline - now_ms()), fmt_date(t.deadline));
+            if let Some(x) = x {
+                println!("VPS expires {}", fmt_date(x));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_arm(c: &Config, on: bool) -> Result<()> {
+    let accts = need(c)?;
+    let sh = Shared { accts: &accts };
+    sh.put_all("armed", json!({"armed": on, "at": now_ms(), "by": c.runner}))?;
+    sh.post_all(&format!("deadman-arm-{}", now_ms()),
+        if on { "Deadman switch ARMED. Send any message here to check in." } else { "Deadman switch DISARMED." }, false);
+    println!("{} on {}", if on { "armed" } else { "disarmed" }, accts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
+    Ok(())
+}
+
+fn cmd_expires(c: &Config, date: &str) -> Result<()> {
+    let ms = parse_date(date)?;
+    let accts = need(c)?;
+    Shared { accts: &accts }.put_all("expires", json!({"ms": ms, "at": now_ms()}))?;
+    println!("VPS expiry set to {}", fmt_date(ms));
+    Ok(())
+}
+
+fn cmd_check(c: &Config) -> Result<()> {
+    let mut ok = true;
+    let mut step = |name: &str, r: Result<String>| match r {
+        Ok(s) => println!("  ok   {name}: {s}"),
+        Err(e) => { ok = false; println!("  FAIL {name}: {e:#}") }
+    };
+    let mut accts = Vec::new();
+    for a in &c.accounts {
+        match connect_one(a) {
+            Ok(x) => { step(&format!("account {}", a.name), Ok(format!("{} in {}", x.mx.me, x.room))); accts.push(x) }
+            Err(e) => step(&format!("account {}", a.name), Err(e)),
+        }
+    }
+    step("expiry", config_expiry(c).map(|x| x.map(fmt_date).unwrap_or("not set".into())));
+    if let Some(a) = &c.dm_all {
+        let owners: Vec<String> = c.accounts.iter().map(|x| x.owner.clone()).collect();
+        match accts.iter().find(|x| x.name == a.account) {
+            Some(x) => step("dm-all users", recipients(&x.mx, a, &owners).map(|u| format!("{} would get a DM", u.len()))),
+            None => step("dm-all users", Err(anyhow!("account {} unreachable", a.account))),
+        }
+        step("dm-all.txt", read_msg(c, "dm-all.txt").map(|s| format!("{} chars", s.len())));
+    }
+    if let Some(m) = &c.matrix_room {
+        for x in &accts {
+            step(&format!("matrix room via {}", x.name), x.mx.join(&m.room).map(|id| format!("joined {id}")));
+        }
+        step("matrix-room.txt", read_msg(c, "matrix-room.txt").map(|s| format!("{} chars", s.len())));
+    }
+    if let Some(e) = &c.email {
+        step("smtp login", email_check(e).map(|_| format!("{}:{}", e.host, e.port)));
+        step("email.txt", read_email(c).map(|(s, _)| format!("subject '{s}'")));
+        step("recipients", Ok(e.to.join(", ")));
+    }
+    if ok { Ok(()) } else { bail!("check failed") }
+}
+
+fn cmd_test(c: &Config) -> Result<()> {
+    let accts = need(c)?;
+    let t = now_ms();
+    if let Some(a) = &c.dm_all {
+        if let Some(x) = accts.iter().find(|x| x.name == a.account) {
+            dm(&x.mx, &x.owner, &format!("deadman-test-{t}-dm"), &format!("[TEST] {}", read_msg(c, "dm-all.txt")?))?;
+            println!("dm-all test DM sent to {}", x.owner);
+        }
+    }
+    if c.matrix_room.is_some() {
+        let body = format!("[TEST, would go to the Matrix room]\n{}", read_msg(c, "matrix-room.txt")?);
+        for x in &accts {
+            x.mx.text(&x.room, &format!("deadman-test-{t}-room"), &body)?;
+            println!("matrix room text posted in the {} control room", x.name);
+        }
+    }
+    if let Some(e) = &c.email {
+        let (s, b) = read_email(c)?;
+        send_email(e, &e.owner_email, &format!("[TEST] {s}"), &b)?;
+        println!("email sent to {}", e.owner_email);
+    }
+    Ok(())
+}
+
+fn cmd_setup_room(c: &Config, name: &str) -> Result<()> {
+    let a = c.accounts.iter().find(|a| a.name == name).ok_or(anyhow!("no account named {name}"))?;
+    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?)?;
+    let invite: Vec<&str> = if mx.me == a.owner { vec![] } else { vec![a.owner.as_str()] };
+    let v = mx.req("POST", "/createRoom", Some(json!({
+        "name": "deadman",
+        "topic": "Send any message here to check in.",
+        "preset": "private_chat",
+        "invite": invite,
+        "power_level_content_override": {"users": {mx.me.clone(): 100, a.owner.clone(): 100}}
+    })))?;
+    println!("{}", v["room_id"].as_str().unwrap_or("?"));
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut cfg = "/etc/deadman/config.toml".to_string();
+    let mut rest = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-c" && i + 1 < args.len() {
+            cfg = args[i + 1].clone();
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let cmd = rest.first().cloned().unwrap_or("run".into());
+    let arg = rest.get(1).cloned().unwrap_or_default();
+    let r = load_config(&cfg).and_then(|c| match cmd.as_str() {
+        "run" => cmd_run(&c),
+        "status" => cmd_status(&c),
+        "check" => cmd_check(&c),
+        "test" => cmd_test(&c),
+        "arm" => cmd_arm(&c, true),
+        "disarm" => cmd_arm(&c, false),
+        "expires" => cmd_expires(&c, &arg),
+        "setup-room" => cmd_setup_room(&c, &arg),
+        _ => Err(anyhow!("usage: deadman [-c config] run|status|check|test|arm|disarm|expires YYYY-MM-DD|setup-room ACCOUNT")),
+    });
+    if let Err(e) = r {
+        eprintln!("[deadman] error: {e:#}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,63 @@
+# "vps" on the server, "home" on the home PC. Must differ between machines.
+runner = "vps"
+
+timeout_days = 3
+warn_days_left = [1, 0.25]              # 24 hours and 6 hours before
+
+# The date the VPS is paid until (UTC). If it comes before the timeout,
+# everything goes out expiry_margin_days before it instead, but never sooner
+# than min_silence_days after your last check-in. After renewing, run
+# `deadman expires YYYY-MM-DD` on either machine; that overrides this line.
+expires = "2027-01-01"
+expiry_margin_days = 1
+min_silence_days = 2
+
+# A runner that reaches no homeserver at all sends the email this many days
+# after the deadline, from the last check-in it saw itself.
+offline_grace_days = 0
+
+messages_dir = "/etc/deadman/messages"
+state_file = "/var/lib/deadman/state.json"
+
+# One account and control room per homeserver. A message from you in any of
+# the control rooms is a check-in.
+[[account]]
+name = "main"
+homeserver = "https://matrix.example.org"
+token_file = "/etc/deadman/main-token"
+control_room = "!ROOMID:example.org"    # from: deadman setup-room main
+owner = "@you:example.org"
+
+# On a homeserver that does NOT run on the VPS. This can be your own account:
+# everything deadman sends is marked and never counts as a check-in.
+[[account]]
+name = "backup"
+homeserver = "https://matrix.other.example"
+token_file = "/etc/deadman/backup-token"
+control_room = "!ROOMID:other.example"  # from: deadman setup-room backup
+owner = "@you:other.example"
+
+# DM every local user of a server. The account must be a server admin.
+[dm_all]
+account = "main"
+admin_room = "#admins:example.org"
+also_servers = []                       # also DM the same usernames on these servers
+exclude = []                            # users who should NOT get the DM
+
+[matrix_room]
+room = "#room:other.example"            # tried through each account in turn
+
+[email]
+# Proton Bridge:      host 127.0.0.1, port 1025, starttls, accept_invalid_certs = true,
+#                     username/password = the ones Bridge shows (not your Proton password)
+# Proton SMTP token:  host smtp.protonmail.ch, port 587, starttls, accept_invalid_certs = false,
+#                     username = your custom-domain address, password = the token
+host = "127.0.0.1"
+port = 1025
+security = "starttls"
+accept_invalid_certs = true
+username = "you@example.org"
+password_file = "/etc/deadman/smtp-password"
+from = "you@example.org"
+to = ["someone@example.org"]
+owner_email = "you@example.org"         # gets the warnings
