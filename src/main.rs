@@ -66,6 +66,9 @@ struct AcctCfg {
     control_room: String,
     /// The owner's account on this homeserver.
     owner: String,
+    /// More of the owner's accounts whose messages also count as check-ins.
+    #[serde(default)]
+    also_checkin: Vec<String>,
     /// Connect here (host:port) instead of resolving the homeserver's name,
     /// still checking its certificate for that name. For a runner on the
     /// homeserver's own machine, e.g. "127.0.0.1:8449".
@@ -335,6 +338,7 @@ impl Mx {
 struct Acct {
     name: String,
     owner: String,
+    also: Vec<String>,
     mx: Mx,
     room: String,
 }
@@ -342,7 +346,7 @@ struct Acct {
 fn connect_one(a: &AcctCfg) -> Result<Acct> {
     let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?, a.connect_to.as_deref())?;
     let room = mx.resolve(&a.control_room)?;
-    Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), mx, room })
+    Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), also: a.also_checkin.clone(), mx, room })
 }
 
 /// Every account that answers. Errors are logged.
@@ -588,10 +592,12 @@ fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<(i64, Option<
     }
     let mut ck = armed["at"].as_i64().unwrap_or(0).max(local.last_checkin_ms);
     for a in sh.accts {
-        match a.mx.latest_from(&a.room, &a.owner) {
-            Ok(Some(t)) => ck = ck.max(t),
-            Ok(None) => {}
-            Err(e) => log(&format!("account {}: reading check-ins: {e:#}", a.name)),
+        for who in std::iter::once(&a.owner).chain(a.also.iter()) {
+            match a.mx.latest_from(&a.room, who) {
+                Ok(Some(t)) => ck = ck.max(t),
+                Ok(None) => {}
+                Err(e) => log(&format!("account {}: reading check-ins: {e:#}", a.name)),
+            }
         }
     }
     for v in sh.get_all("checkin") {
@@ -1066,13 +1072,15 @@ fn cmd_test(c: &Config) -> Result<()> {
 fn cmd_setup_room(c: &Config, name: &str) -> Result<()> {
     let a = c.accounts.iter().find(|a| a.name == name).ok_or(anyhow!("no account named {name}"))?;
     let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?, a.connect_to.as_deref())?;
-    let invite: Vec<&str> = if mx.me == a.owner { vec![] } else { vec![a.owner.as_str()] };
+    let invite: Vec<&str> = std::iter::once(&a.owner).chain(a.also_checkin.iter())
+        .map(String::as_str).filter(|u| *u != mx.me).collect();
     let v = mx.req("POST", "/createRoom", Some(json!({
         "name": "deadman",
         "topic": "Send any message here to check in.",
         "preset": "private_chat",
         "invite": invite,
-        "power_level_content_override": {"users": {mx.me.clone(): 100, a.owner.clone(): 100}}
+        // the creator already has full power (and room v12 refuses listing it)
+        "power_level_content_override": {"users": {a.owner.clone(): 100}}
     })))?;
     println!("{}", v["room_id"].as_str().unwrap_or("?"));
     Ok(())
