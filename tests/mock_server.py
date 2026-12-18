@@ -90,7 +90,15 @@ class H(BaseHTTPRequestHandler):
         if parts[0] == "directory":
             m_ = {f"#ctl:{NAME}": CTL, f"#admins:{NAME}": ADM}
             return self.j(200, {"room_id": m_[parts[2]]}) if parts[2] in m_ else self.j(404, {"errcode": "M_NOT_FOUND"})
+        if parts[0] == "sync":
+            name = {"m.room.name": {"type": "m.room.name", "state_key": "", "content": {"name": "Friends\u2019 Room"}}}
+            if NAME == "main":
+                return self.j(200, {"rooms": {"invite": {"!named:elsewhere": {"invite_state": {"events": [name["m.room.name"]]}}},
+                                              "join": {CTL: {"state": {"events": []}}}}})
+            return self.j(200, {"rooms": {"join": {"!named:elsewhere": {"state": {"events": [name["m.room.name"]]}},
+                                                   CTL: {"state": {"events": []}}}}})
         if parts[0] == "join":
+            log(f"JOIN {parts[1]}")
             return self.j(200, {"room_id": "!target:elsewhere" if parts[1].startswith("#") else parts[1]})
         if parts[0] == "createRoom":
             b = self.body()

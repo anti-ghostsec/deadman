@@ -85,7 +85,7 @@ admin_room = "#admins:main"
 also_servers = ["twin"]
 
 [matrix_room]
-room = "#target:elsewhere"
+room = "friends' room"  # matched by name, case and apostrophe style ignored
 
 [email]
 host = "127.0.0.1"
@@ -118,7 +118,7 @@ def lines(pred):
 def count_sent():
     """How many times each final message went out."""
     dms = lines(lambda l: "CREATE" in l)
-    room = lines(lambda l: "!target:elsewhere" in l and "SEND" in l and "TEST" not in l)
+    room = lines(lambda l: "!named:elsewhere" in l and "SEND" in l and "TEST" not in l)
     mails = lines(lambda l: "MAIL to=" in l and "Goodbye" in l)
     return dms, room, mails
 
@@ -158,7 +158,7 @@ try:
     check("test only reaches the owner",
           code == 0 and len(invites) == 1 and "@owner:main" in invites[0]
           and len(mails) == 1 and "owner@example.org" in mails[0]
-          and not lines(lambda l: "!target:elsewhere" in l), LOG.read_text())
+          and not lines(lambda l: "!named:elsewhere" in l), LOG.read_text())
 
     print("own account on backup: the tool's messages are not check-ins")
     start()
@@ -199,7 +199,7 @@ try:
     time.sleep(TIMEOUT + 1)
     code, out = run(home, "run")
     check("home sends room message via backup and the emails",
-          len(lines(lambda l: "!target:elsewhere" in l and "@owner:backup" in l)) == 1
+          len(lines(lambda l: "!named:elsewhere" in l and "@owner:backup" in l)) == 1
           and len(lines(lambda l: "Goodbye" in l)) == 2, out)
     check("run reports the DMs as not done", code != 0)
     down("main", False)

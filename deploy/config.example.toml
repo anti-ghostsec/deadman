@@ -45,7 +45,7 @@ also_servers = []                       # also DM the same usernames on these se
 exclude = []                            # users who should NOT get the DM
 
 [matrix_room]
-room = "#room:other.example"            # tried through each account in turn
+room = "#room:other.example"            # alias, !id, or the room's name (invite the account); tried through each account in turn
 
 [email]
 # Proton Bridge:      host 127.0.0.1, port 1025, starttls, accept_invalid_certs = true,

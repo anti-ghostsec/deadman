@@ -210,6 +210,48 @@ impl Mx {
         Ok(v["room_id"].as_str().unwrap_or(room).to_string())
     }
 
+    /// A room by alias, ID, or name. A name is looked up among the rooms this
+    /// account is in, then its pending invites (accepted here), so a private
+    /// room with no address works once the account has been invited.
+    fn enter(&self, room: &str) -> Result<String> {
+        if room.starts_with('!') || room.starts_with('#') {
+            return self.join(room);
+        }
+        let norm = |s: &str| s.trim().replace('\u{2019}', "'").to_lowercase();
+        let want = norm(room);
+        let filter = json!({
+            "room": {"timeline": {"limit": 0}, "state": {"types": ["m.room.name"], "lazy_load_members": true},
+                     "ephemeral": {"types": []}, "account_data": {"types": []}},
+            "presence": {"types": []}, "account_data": {"types": []}
+        });
+        let v = self.req("GET", &format!("/sync?timeout=0&filter={}", enc(&filter.to_string())), None)?;
+        let named = |evs: &Value| {
+            evs.as_array().into_iter().flatten()
+                .any(|e| e["type"] == "m.room.name" && e["content"]["name"].as_str().map(norm).as_deref() == Some(&want))
+        };
+        let mut hits: Vec<(String, bool)> = Vec::new();
+        for (id, r) in v["rooms"]["join"].as_object().into_iter().flatten() {
+            if named(&r["state"]["events"]) || named(&r["timeline"]["events"]) {
+                hits.push((id.clone(), false));
+            }
+        }
+        for (id, r) in v["rooms"]["invite"].as_object().into_iter().flatten() {
+            if named(&r["invite_state"]["events"]) {
+                hits.push((id.clone(), true));
+            }
+        }
+        match hits.len() {
+            0 => bail!("not in, or invited to, a room named '{room}'"),
+            1 => {}
+            n => bail!("{n} rooms are named '{room}'; put its !id in the config instead"),
+        }
+        let (id, invited) = hits.remove(0);
+        if invited {
+            self.join(&id)?;
+        }
+        Ok(id)
+    }
+
     fn send(&self, room: &str, txn: &str, mut content: Value) -> Result<String> {
         content[MARK] = json!(true);
         let v = self.req("PUT", &format!("/rooms/{}/send/m.room.message/{}", enc(room), enc(txn)), Some(content))?;
@@ -632,7 +674,7 @@ impl Run<'_> {
                     // any account that can get in will do
                     let mut last = anyhow!("no account reachable");
                     for a in self.sh.accts {
-                        match a.mx.join(room).and_then(|id| a.mx.text(&id, &format!("deadman-{ck}-room"), &body)) {
+                        match a.mx.enter(room).and_then(|id| a.mx.text(&id, &format!("deadman-{ck}-room"), &body)) {
                             Ok(_) => return Ok(()),
                             Err(e) => last = anyhow!("via {}: {e:#}", a.name),
                         }
@@ -864,7 +906,7 @@ fn cmd_check(c: &Config) -> Result<()> {
     }
     if let Some(m) = &c.matrix_room {
         for x in &accts {
-            step(&format!("matrix room via {}", x.name), x.mx.join(&m.room).map(|id| format!("joined {id}")));
+            step(&format!("matrix room via {}", x.name), x.mx.enter(&m.room).map(|id| format!("in {id}")));
         }
         step("matrix-room.txt", read_msg(c, "matrix-room.txt").map(|s| format!("{} chars", s.len())));
     }

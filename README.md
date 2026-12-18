@@ -43,6 +43,13 @@ posts a warning in every control room (mentioning you) and emails you.
 
 What it can't cover: if every machine running it is off, nothing is sent.
 
+## The room post
+
+`[matrix_room] room` can be an alias (`#room:server`), a room ID, or the room's
+name. A name is matched (ignoring case) against rooms each account is in, and
+against pending invites, which deadman accepts. So for a private room with no
+address, invite the account and put the room's name in the config.
+
 ## Accounts
 
 Each `[[account]]` needs an access token. Any account works, including your own
