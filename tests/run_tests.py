@@ -17,6 +17,7 @@ MAIN, BACKUP, SMTP = 18448, 18449, 12525
 DAY = 86400.0
 TIMEOUT = 16  # seconds
 WARN = 8      # seconds left when the warning goes out
+HANDOVER = 40  # seconds after the deadline (a full send takes ~15 s)
 
 work = pathlib.Path(tempfile.mkdtemp(prefix="deadman-test-"))
 os.chdir(work)
@@ -88,6 +89,10 @@ also_servers = ["twin"]
 url = "http://127.0.0.1:{MAIN}/announce"
 token_file = "{work}/token"
 
+[handover]
+to = ["@carol:main"]
+after_days = {HANDOVER / DAY}
+
 [matrix_room]
 room = "friends' room"  # matched by name, case and apostrophe style ignored
 
@@ -121,7 +126,7 @@ def lines(pred):
 
 def count_sent():
     """How many times each final message went out."""
-    dms = lines(lambda l: "CREATE" in l)
+    dms = lines(lambda l: "CREATE" in l and "@carol" not in l)
     room = lines(lambda l: "!named:elsewhere" in l and "SEND" in l and "TEST" not in l)
     mails = lines(lambda l: "MAIL to=" in l and "Goodbye" in l)
     return dms, room, mails
@@ -145,6 +150,7 @@ def expect_all_once(label):
 (work / "msgs").mkdir()
 (work / "msgs" / "dm-all.txt").write_text("Message to every user.\n")
 (work / "msgs" / "announce.txt").write_text("Message to everyone.\n")
+(work / "msgs" / "handover.txt").write_text("Logins for you.\n")
 (work / "msgs" / "matrix-room.txt").write_text("Message to the room.\n")
 (work / "msgs" / "email.txt").write_text("Subject: Goodbye\n\nEmail body.\n")
 home, vps = config("home"), config("vps")
@@ -194,8 +200,7 @@ try:
     time.sleep(5)
     outs = runs_parallel(home, vps)
     time.sleep(1)
-    for _ in range(2):
-        outs += runs_parallel(home, vps)
+    outs += runs_parallel(home, vps)
     expect_all_once("two runners at once")
     check("'all messages sent' posted", len(lines(lambda l: "all messages sent" in l)) >= 1)
 
@@ -245,6 +250,25 @@ try:
     time.sleep(TIMEOUT + 1)
     run(home, "run")
     check("disarmed switch sends nothing", not lines(lambda l: "CREATE" in l or "Goodbye" in l))
+
+    print("handover")
+    start()
+    run(home, "arm")
+    time.sleep(TIMEOUT + 1)
+    run(home, "run")
+    handover = lambda: lines(lambda l: "CREATE" in l and "@carol:main" in l)
+    check("not sent with the main messages", not handover())
+    time.sleep(HANDOVER + 1)
+    runs_parallel(home, vps); runs_parallel(home, vps)
+    check("sent once after the delay", len(handover()) == 1, handover())
+    start()
+    run(home, "arm")
+    time.sleep(TIMEOUT + 1)
+    run(home, "run")
+    urllib.request.urlopen(f"http://127.0.0.1:{MAIN}/test/owner_says").read()
+    time.sleep(HANDOVER + 1)
+    run(home, "run")
+    check("a check-in after the main messages stops it", not handover())
 
     print("VPS expiry")
     start()

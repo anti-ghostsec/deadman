@@ -123,6 +123,8 @@ class H(BaseHTTPRequestHandler):
             r = parts[1]
             if parts[2] == "send":
                 return self.j(200, {"event_id": add(r, BOT, parts[3], self.body(), parts[4])})
+            if parts[2] == "state" and len(parts) == 3:
+                return self.j(200, [{"type": t, "state_key": k, "content": c} for (t, k), c in room(r)["state"].items()])
             if parts[2] == "state":
                 k = parts[4] if len(parts) > 4 else ""
                 if m == "PUT":

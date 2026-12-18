@@ -50,6 +50,7 @@ struct Config {
     state_file: PathBuf,
     dm_all: Option<DmAll>,
     announce: Option<Announce>,
+    handover: Option<Handover>,
     matrix_room: Option<MatrixRoom>,
     email: Option<Email>,
 }
@@ -97,6 +98,17 @@ struct DmAll {
 struct Announce {
     url: String,
     token_file: PathBuf,
+}
+
+/// A private message (messages/handover.txt) sent as a DM to a few people,
+/// `after_days` after the main messages, and never later than the day
+/// before the VPS expires. A check-in before then stops it.
+#[derive(Deserialize)]
+struct Handover {
+    #[serde(default)]
+    to: Vec<String>,
+    #[serde(default = "d_one")]
+    after_days: f64,
 }
 
 #[derive(Deserialize)]
@@ -643,24 +655,53 @@ impl Run<'_> {
             json!({"for_checkin": self.checkin, "items": items, "complete": complete, "by": self.c.runner, "ts": now_ms()}))
     }
 
-    fn claim(&self, ch: &str) -> Result<bool> {
-        let key = format!("claim-{ch}");
-        for s in self.sh.get_all(&key) {
-            let other = s["by"].as_str() != Some(&self.c.runner);
-            let fresh = now_ms() - s["ts"].as_i64().unwrap_or(0) < CLAIM_MS;
-            if other && fresh && s["for_checkin"].as_i64() == Some(self.checkin) {
-                return Ok(false);
+    /// Every runner's claim on a channel (each runner has its own state key,
+    /// so simultaneous claims can't overwrite each other).
+    fn claims(&self, ch: &str) -> Vec<Value> {
+        let prefix = format!("claim-{ch}-");
+        let mut out = Vec::new();
+        for a in self.sh.accts {
+            let Ok(v) = a.mx.req("GET", &format!("/rooms/{}/state", enc(&a.room)), None) else { continue };
+            for ev in v.as_array().into_iter().flatten() {
+                if ev["type"] == STATE_TYPE && ev["state_key"].as_str().is_some_and(|k| k.starts_with(&prefix)) {
+                    out.push(ev["content"].clone());
+                }
             }
         }
+        out
+    }
+
+    fn live_other(&self, s: &Value) -> bool {
+        s["by"].as_str().is_some_and(|o| o != self.c.runner)
+            && s["for_checkin"].as_i64() == Some(self.checkin)
+            && now_ms() - s["ts"].as_i64().unwrap_or(0) < CLAIM_MS
+    }
+
+    /// Only one runner works on a channel at a time.
+    fn claim(&self, ch: &str) -> Result<bool> {
+        if self.claims(ch).iter().any(|s| self.live_other(s)) {
+            return Ok(false);
+        }
+        let key = format!("claim-{ch}-{}", self.c.runner);
         self.sh.put_all(&key, json!({"by": self.c.runner, "ts": now_ms(), "for_checkin": self.checkin}))?;
         sleep(Duration::from_secs(3));
-        Ok(self.sh.get_all(&key).iter().all(|s| {
-            s["by"].as_str() == Some(&self.c.runner) || s["for_checkin"].as_i64() != Some(self.checkin)
-        }))
+        // Runners that claimed at once all see each other: the one whose name
+        // sorts first goes ahead, the others withdraw.
+        let me = self.c.runner.as_str();
+        let beaten = self.claims(ch).iter()
+            .any(|s| self.live_other(s) && s["by"].as_str().is_some_and(|o| o < me));
+        if beaten {
+            self.release_mine(ch);
+        }
+        Ok(!beaten)
+    }
+
+    fn release_mine(&self, ch: &str) {
+        let _ = self.sh.put_all(&format!("claim-{ch}-{}", self.c.runner), json!({}));
     }
 
     fn release(&self, ch: &str) {
-        let _ = self.sh.put_all(&format!("claim-{ch}"), json!({}));
+        self.release_mine(ch);
     }
 
     /// Ok(true) once every item has gone out; Ok(false) if another runner holds it.
@@ -701,6 +742,13 @@ impl Run<'_> {
             bail!("{ch}: {failed} failed, will retry next run");
         }
         Ok(true)
+    }
+
+    fn handover(&self, h: &Handover) -> Result<bool> {
+        let body = read_msg(self.c, "handover.txt")?;
+        let acct = self.sh.accts.first().ok_or(anyhow!("handover: no account reachable"))?;
+        let ck = self.checkin;
+        self.channel("handover", h.to.clone(), |u| dm(&acct.mx, u, &format!("deadman-{ck}-handover-{u}"), &body))
     }
 
     /// One post to everyone, then one by one to whoever it failed for.
@@ -868,22 +916,54 @@ fn cmd_run(c: &Config) -> Result<()> {
         warn(c, &sh, &t, left)?;
         return Ok(());
     }
-    if sh.get_all("fired").iter().any(|f| f["for_checkin"].as_i64() == Some(checkin)) {
-        log("already sent everything for this check-in");
-        return Ok(());
-    }
-    log("deadline reached: sending messages");
     let run = Run { c, sh: &sh, checkin };
-    let res = run.fire();
-    if let Ok(true) = res {
-        sh.post_all(&format!("deadman-done-{checkin}"), "Deadman switch: all messages sent.", false);
-        if let Some(e) = &c.email {
-            local.email_for_checkin = checkin;
-            local.email_done = e.to.clone();
-            save_local(c, &local);
+    let res = if sh.get_all("fired").iter().any(|f| f["for_checkin"].as_i64() == Some(checkin)) {
+        log("main messages already sent for this check-in");
+        Ok(true)
+    } else {
+        log("deadline reached: sending messages");
+        let res = run.fire();
+        if let Ok(true) = res {
+            let mut note = "Deadman switch: all messages sent.".to_string();
+            if let Some(h) = c.handover.as_ref().filter(|h| !h.to.is_empty()) {
+                note.push_str(&format!(
+                    " The handover goes out on {} UTC unless you send a message here before then.",
+                    fmt_ts(handover_at(c, h, &t))
+                ));
+            }
+            sh.post_all(&format!("deadman-done-{checkin}"), &note, true);
+            if let Some(e) = &c.email {
+                local.email_for_checkin = checkin;
+                local.email_done = e.to.clone();
+                save_local(c, &local);
+            }
+        }
+        res
+    };
+    let mut res = res.map(|_| ());
+    if let Some(h) = c.handover.as_ref().filter(|h| !h.to.is_empty()) {
+        if now_ms() >= handover_at(c, h, &t) {
+            if let Err(e) = run.handover(h) {
+                res = res.and(Err(e));
+            }
         }
     }
-    res.map(|_| ())
+    res
+}
+
+/// When the handover is due: after_days past the deadline, but no later than
+/// the day before expiry (and never before the deadline).
+fn handover_at(c: &Config, h: &Handover, t: &Timer) -> i64 {
+    let mut at = t.deadline + dms(h.after_days);
+    if let Some(x) = t.expires {
+        at = at.min((x - dms(c.expiry_margin_days)).max(t.deadline));
+    }
+    at
+}
+
+fn fmt_ts(ms: i64) -> String {
+    let m = ms.rem_euclid(DAY_MS) / 60_000;
+    format!("{} {:02}:{:02}", fmt_date(ms), m / 60, m % 60)
 }
 
 fn warn(c: &Config, sh: &Shared, t: &Timer, left: i64) -> Result<()> {
@@ -1025,6 +1105,10 @@ fn cmd_check(c: &Config) -> Result<()> {
     if let Some(an) = &c.announce {
         step("announce", announce_count(an));
         step("announce.txt", read_msg(c, "announce.txt").map(|s| format!("{} chars", s.len())));
+    }
+    if let Some(h) = &c.handover {
+        step("handover", if h.to.is_empty() { Ok("no one listed yet, so it sends nothing".into()) }
+            else { read_msg(c, "handover.txt").map(|s| format!("{} chars to {}, {} day(s) after", s.len(), h.to.join(", "), h.after_days)) });
     }
     if let Some(m) = &c.matrix_room {
         for x in &accts {
