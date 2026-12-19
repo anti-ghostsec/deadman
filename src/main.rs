@@ -884,11 +884,24 @@ fn cmd_run(c: &Config) -> Result<()> {
     };
 
     // spread the newest check-in and expiry to every homeserver we reach
+    let mut prev = 0;
     for a in &accts {
         let have = a.mx.get_state(&a.room, "checkin").ok().flatten().and_then(|v| v["ts"].as_i64()).unwrap_or(0);
+        prev = prev.max(have);
         if have < checkin {
             let _ = a.mx.put_state(&a.room, "checkin", json!({"ts": checkin}));
         }
+    }
+    // a new check-in (not the first record after arming): confirm it. The
+    // fixed transaction ID keeps a second runner from posting it again.
+    if prev != 0 && checkin > prev {
+        let t = timer(c, checkin, expires);
+        sh.post_all(
+            &format!("deadman-ack-{checkin}"),
+            &format!("Checked in. The messages now go out on {} UTC unless you check in again.", fmt_ts(t.deadline)),
+            false,
+        );
+        log("new check-in confirmed");
     }
     local.armed = true;
     local.last_checkin_ms = checkin;

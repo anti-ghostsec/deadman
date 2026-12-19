@@ -197,6 +197,8 @@ try:
     time.sleep(TIMEOUT - 4)
     code, out = run(vps, "run")
     check("check-in on backup only delays the deadline", "deadline reached" not in out, out)
+    acks = lines(lambda l: "Checked in." in l)
+    check("check-in confirmed once in each control room", len(acks) == 2, acks)
     time.sleep(5)
     outs = runs_parallel(home, vps)
     time.sleep(1)
