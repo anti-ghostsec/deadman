@@ -88,6 +88,10 @@ struct AcctCfg {
     /// More of the owner's accounts whose messages also count as check-ins.
     #[serde(default)]
     also_checkin: Vec<String>,
+    /// Older control rooms: a message there still counts as a check-in, so
+    /// moving to a new room can't miss one sent to the old room by habit.
+    #[serde(default)]
+    also_rooms: Vec<String>,
     /// Connect here (host:port) instead of resolving the homeserver's name,
     /// still checking its certificate for that name. For a runner on the
     /// homeserver's own machine, e.g. "127.0.0.1:8449".
@@ -388,6 +392,7 @@ struct Acct {
     also: Vec<String>,
     mx: Mx,
     room: String,
+    old_rooms: Vec<String>,
 }
 
 fn connect_one(a: &AcctCfg) -> Result<Acct> {
@@ -402,7 +407,9 @@ fn connect_one(a: &AcctCfg) -> Result<Acct> {
         None => Mx::new(&a.homeserver, token, None)?,
     };
     let room = mx.resolve(&a.control_room)?;
-    Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), also: a.also_checkin.clone(), mx, room })
+    let old_rooms = a.also_rooms.iter().filter_map(|r| mx.resolve(r).map_err(|e|
+        log(&format!("account {}: old room {r}: {e:#}", a.name))).ok()).collect();
+    Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), also: a.also_checkin.clone(), mx, room, old_rooms })
 }
 
 /// Every account that answers. Errors are logged.
@@ -702,8 +709,9 @@ fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<Seen>> {
     let mut ck = armed_at.max(local.last_checkin_ms);
     let mut cmd: Option<(i64, String)> = None;
     for a in sh.accts {
-        for who in std::iter::once(&a.owner).chain(a.also.iter()) {
-            match a.mx.latest_from(&a.room, who) {
+        for (room, who) in std::iter::once(&a.room).chain(a.old_rooms.iter())
+            .flat_map(|r| std::iter::once(&a.owner).chain(a.also.iter()).map(move |w| (r, w))) {
+            match a.mx.latest_from(room, who) {
                 Ok((t, c)) => {
                     if let Some(t) = t {
                         ck = ck.max(t);
@@ -1314,6 +1322,13 @@ fn cmd_check(c: &Config) -> Result<()> {
             Err(e) => step(&format!("account {}", a.name), Err(e)),
         }
     }
+    for x in &accts {
+        let path = format!("/rooms/{}/state/m.room.encryption/", enc(&x.room));
+        step(&format!("control room via {}", x.name), match x.mx.req("GET", &path, None) {
+            Ok(_) => Err(anyhow!("encrypted, so pause and resume can't be read (make a new room with setup-room)")),
+            Err(_) => Ok("not encrypted, commands can be read".into()),
+        });
+    }
     step("expiry", config_expiry(c).map(|x| x.map(fmt_date).unwrap_or("not set".into())));
     if let Some(a) = &c.dm_all {
         let owners: Vec<String> = c.accounts.iter().map(|x| x.owner.clone()).collect();
@@ -1382,7 +1397,16 @@ fn cmd_setup_room(c: &Config, name: &str) -> Result<()> {
     let v = mx.req("POST", "/createRoom", Some(json!({
         "name": "deadman",
         "topic": "Send any message here to check in.",
-        "preset": "private_chat",
+        // public_chat keeps the server from turning on encryption (which it
+        // forces on private_chat rooms); join and guest rules close it again.
+        // The bot has no keys, so it could not read "pause" in an encrypted room.
+        "preset": "public_chat",
+        "visibility": "private",
+        "initial_state": [
+            {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
+            {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+            {"type": "m.room.guest_access", "state_key": "", "content": {"guest_access": "forbidden"}}
+        ],
         "invite": invite,
         // the creator already has full power (and room v12 refuses listing it)
         "power_level_content_override": {"users": {a.owner.clone(): 100}}

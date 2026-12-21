@@ -105,7 +105,12 @@ server.
 ## Commands
 
 ```
-deadman setup-room NAME   create the control room for account NAME (prints its ID)
+deadman setup-room NAME   create the control room for account NAME (prints its ID).
+                          It is invite-only and not encrypted: the bot has no keys,
+                          so in an encrypted room it sees that you wrote but can't
+                          read "pause". `check` warns if the control room is encrypted.
+                          After moving rooms, list the old one in `also_rooms` so a
+                          message there still counts as a check-in.
 deadman check             test every part without sending anything
 deadman test              send every message to the owner only
 deadman arm               start the timer (now counts as a check-in)
