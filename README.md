@@ -50,6 +50,14 @@ homeserver keeps the last pause it saw.
   doesn't post a second copy.
 - Everything is marked as done only once every channel has finished. A run
   that fails retries 15 minutes later, for as long as it takes.
+- Nothing goes out without notice. Sending needs a warning posted at least
+  `min_notice_days` (default 1) earlier, with the runner connected ever
+  since. If the deadline passes while a runner can't reach the server (an
+  outage, a failover, the machine off), it posts a fresh warning when it
+  gets back and waits that long again.
+- `connect_to` is only a shortcut. If the local copy of the server isn't
+  answering (for example after a failover to another machine), the runner
+  uses the public address.
 - A runner that reaches no homeserver at all never sends early. At the
   deadline worked out from the last check-in it saw, it sends the email from
   its own record (`offline_grace_days` adds a delay).

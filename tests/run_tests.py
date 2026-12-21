@@ -62,6 +62,8 @@ runner = "{runner}"
 timeout_days = {TIMEOUT / DAY}
 warn_days_left = [{WARN / DAY}]
 min_silence_days = 0
+min_notice_days = 0
+gap_minutes = {12 / 60}  # longer than the notice wait, shorter than an outage
 messages_dir = "{work}/msgs"
 state_file = "{work}/state-{runner}.json"
 {extra}
@@ -304,6 +306,49 @@ try:
     code, out = run(home, "status")
     left = float(out.split("go out in ")[1].split(" days")[0])
     check("pause capped at 30 days", abs(left - 30 - TIMEOUT / DAY) < 0.01, out)
+
+    print("notice period")
+    NOTICE = 6
+    def gated(name, extra=""):
+        cfg = config(name, extra)
+        cfg.write_text(cfg.read_text().replace("min_notice_days = 0", f"min_notice_days = {NOTICE / DAY}"))
+        return cfg
+    g = gated("g")
+    start()
+    run(g, "arm")
+    end = time.time() + TIMEOUT + NOTICE + 3
+    while time.time() < end:
+        run(g, "run")
+        time.sleep(1)
+    check("normal flow: warned, then sent once", len(lines(lambda l: "Goodbye" in l)) == 2
+          and not lines(lambda l: "deadline passed while" in l), LOG.read_text()[-500:])
+    start()
+    g = gated("g2", "offline_grace_days = 1000")
+    run(g, "arm")
+    run(g, "run")
+    down("main", True); down("backup", True)
+    time.sleep(TIMEOUT + 2)
+    run(g, "run")
+    down("main", False); down("backup", False)
+    run(g, "run"); run(g, "run")
+    check("servers back after the deadline: nothing sent at once", not lines(lambda l: "Goodbye" in l))
+    check("... a fresh warning instead", len(lines(lambda l: "deadline passed while" in l)) >= 1)
+    say("still here")
+    time.sleep(NOTICE + 1)
+    run(g, "run")
+    check("... and a check-in then stops it", not lines(lambda l: "Goodbye" in l))
+    start()
+    g = gated("g3", "offline_grace_days = 1000")
+    run(g, "arm")
+    run(g, "run")
+    down("main", True); down("backup", True)
+    time.sleep(TIMEOUT + 2)
+    run(g, "run")
+    down("main", False); down("backup", False)
+    run(g, "run")
+    time.sleep(NOTICE + 1)
+    run(g, "run")
+    check("without a check-in it sends after the notice period", len(lines(lambda l: "Goodbye" in l)) == 2)
 
     print("VPS expiry")
     start()

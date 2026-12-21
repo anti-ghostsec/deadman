@@ -47,6 +47,15 @@ struct Config {
     /// Off by default: the date is then only a reminder in the warnings.
     #[serde(default)]
     fire_before_expiry: bool,
+    /// Never send unless the owner was warned at least this long before,
+    /// and this runner stayed connected since. After an outage past the
+    /// deadline this means a fresh warning and this much more time. 0 = off.
+    #[serde(default = "d_one")]
+    min_notice_days: f64,
+    /// A runner that couldn't reach any homeserver for this long counts as
+    /// having been cut off (see min_notice_days).
+    #[serde(default = "d_gap")]
+    gap_minutes: f64,
     /// Longest pause the owner can ask for, in days.
     #[serde(default = "d_max_pause")]
     max_pause_days: f64,
@@ -66,6 +75,7 @@ fn d_warn() -> Vec<f64> { vec![1.0, 0.25] }
 fn d_one() -> f64 { 1.0 }
 fn d_two() -> f64 { 2.0 }
 fn d_max_pause() -> f64 { 30.0 }
+fn d_gap() -> f64 { 60.0 }
 
 #[derive(Deserialize)]
 struct AcctCfg {
@@ -381,7 +391,16 @@ struct Acct {
 }
 
 fn connect_one(a: &AcctCfg) -> Result<Acct> {
-    let mx = Mx::new(&a.homeserver, read_secret(&a.token_file)?, a.connect_to.as_deref())?;
+    let token = read_secret(&a.token_file)?;
+    // connect_to is only a shortcut: if the local copy isn't serving (say it
+    // failed over to another machine), go the normal way
+    let mx = match a.connect_to.as_deref() {
+        Some(to) => Mx::new(&a.homeserver, token.clone(), Some(to)).or_else(|e| {
+            log(&format!("account {}: via {to}: {e:#}; trying the public address", a.name));
+            Mx::new(&a.homeserver, token, None)
+        })?,
+        None => Mx::new(&a.homeserver, token, None)?,
+    };
     let room = mx.resolve(&a.control_room)?;
     Ok(Acct { name: a.name.clone(), owner: a.owner.clone(), also: a.also_checkin.clone(), mx, room })
 }
@@ -447,6 +466,14 @@ struct Local {
     expires_ms: Option<i64>,
     #[serde(default)]
     pause_until: i64,
+    #[serde(default)]
+    pause_at: i64,
+    /// last run that reached a homeserver
+    #[serde(default)]
+    last_ok_ms: i64,
+    /// when this runner got back after being cut off
+    #[serde(default)]
+    resumed_at: i64,
     email_for_checkin: i64,
     email_done: Vec<String>,
 }
@@ -660,6 +687,7 @@ struct Seen {
     checkin: i64,
     expires: Option<i64>,
     pause_until: i64,
+    pause_at: i64,
     /// a pause/resume command first seen on this run
     new_pause: Option<String>,
 }
@@ -692,8 +720,14 @@ fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<Seen>> {
     }
     // pauses: the newest command wins; one from before arming doesn't count
     let stored = sh.newest("pause");
-    let stored_at = stored.as_ref().and_then(|v| v["at"].as_i64()).unwrap_or(0);
+    let mut stored_at = stored.as_ref().and_then(|v| v["at"].as_i64()).unwrap_or(0);
     let mut pause_until = stored.as_ref().and_then(|v| v["until"].as_i64()).unwrap_or(0);
+    // a pause this runner saw that the server lost (failover restores a backup)
+    if local.pause_at > stored_at {
+        let _ = sh.put_all("pause", json!({"until": local.pause_until, "at": local.pause_at}));
+        stored_at = local.pause_at;
+        pause_until = local.pause_until;
+    }
     if stored_at < armed_at {
         pause_until = 0;
     }
@@ -703,6 +737,7 @@ fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<Seen>> {
             if let Some(until) = parse_pause(&body, at, c.max_pause_days) {
                 sh.put_all("pause", json!({"until": until, "at": at}))?;
                 pause_until = until;
+                stored_at = at;
                 new_pause = Some(if until > at {
                     format!("Paused until {} UTC.", fmt_ts(until))
                 } else {
@@ -718,7 +753,7 @@ fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<Seen>> {
         Some(v) => v["ms"].as_i64(),
         None => config_expiry(c)?,
     };
-    Ok(Some(Seen { checkin: ck, expires, pause_until, new_pause }))
+    Ok(Some(Seen { checkin: ck, expires, pause_until, pause_at: stored_at, new_pause }))
 }
 
 // ---------- sending ----------
@@ -975,6 +1010,13 @@ fn cmd_run(c: &Config) -> Result<()> {
         return offline(c, &mut local);
     }
     let sh = Shared { accts: &accts };
+    let now = now_ms();
+    if local.last_ok_ms != 0 && now - local.last_ok_ms > (c.gap_minutes * 60_000.0) as i64 {
+        log(&format!("reached a homeserver again after {:.1} hours", (now - local.last_ok_ms) as f64 / 3.6e6));
+        local.resumed_at = now;
+    }
+    local.last_ok_ms = now;
+    save_local(c, &local);
     let Some(seen) = gather(c, &sh, &local)? else {
         log("not armed");
         local.armed = false;
@@ -1008,6 +1050,7 @@ fn cmd_run(c: &Config) -> Result<()> {
     local.last_checkin_ms = checkin;
     local.expires_ms = expires;
     local.pause_until = pause_until;
+    local.pause_at = seen.pause_at;
     let cycle = checkin.max(pause_until);
     for s in sh.get_all("sent-email") {
         if s["for_checkin"].as_i64() == Some(cycle) {
@@ -1030,11 +1073,15 @@ fn cmd_run(c: &Config) -> Result<()> {
         days(now_ms() - t.checkin), days(left), accts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")));
 
     if left > 0 {
-        warn(c, &sh, &t, left)?;
+        warn(c, &sh, &t, left, local.resumed_at)?;
+        return Ok(());
+    }
+    let fired = sh.get_all("fired").iter().any(|f| f["for_checkin"].as_i64() == Some(checkin));
+    if !fired && !notice_given(c, &sh, &t, local.resumed_at)? {
         return Ok(());
     }
     let run = Run { c, sh: &sh, checkin };
-    let res = if sh.get_all("fired").iter().any(|f| f["for_checkin"].as_i64() == Some(checkin)) {
+    let res = if fired {
         log("main messages already sent for this check-in");
         Ok(true)
     } else {
@@ -1083,7 +1130,7 @@ fn fmt_ts(ms: i64) -> String {
     format!("{} {:02}:{:02}", fmt_date(ms), m / 60, m % 60)
 }
 
-fn warn(c: &Config, sh: &Shared, t: &Timer, left: i64) -> Result<()> {
+fn warn(c: &Config, sh: &Shared, t: &Timer, left: i64, resumed_at: i64) -> Result<()> {
     let mut levels = c.warn_days_left.clone();
     levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let Some(level) = levels.iter().find(|w| days(left) <= **w) else { return Ok(()) };
@@ -1119,8 +1166,53 @@ fn warn(c: &Config, sh: &Shared, t: &Timer, left: i64) -> Result<()> {
         }
     }
     sh.put_all(&key, json!({"for_checkin": t.cycle, "ts": now_ms()}))?;
+    // the notice period counts from the first warning since this runner
+    // was last cut off
+    let first = sh.get_all("last-call").iter()
+        .filter(|v| v["for_checkin"].as_i64() == Some(t.cycle))
+        .filter_map(|v| v["ts"].as_i64())
+        .any(|ts| ts >= resumed_at);
+    if !first {
+        sh.put_all("last-call", json!({"for_checkin": t.cycle, "ts": now_ms()}))?;
+    }
     log(&format!("sent warning ({level} days)"));
     Ok(())
+}
+
+/// Past the deadline. True once the owner was warned at least
+/// min_notice_days ago and this runner hasn't been cut off since. Otherwise
+/// posts (and emails) a last warning when there's no usable one yet.
+fn notice_given(c: &Config, sh: &Shared, t: &Timer, resumed_at: i64) -> Result<bool> {
+    if c.min_notice_days <= 0.0 {
+        return Ok(true);
+    }
+    let now = now_ms();
+    let last = sh.get_all("last-call").iter()
+        .filter(|v| v["for_checkin"].as_i64() == Some(t.cycle))
+        .filter_map(|v| v["ts"].as_i64())
+        .filter(|ts| *ts >= resumed_at)
+        .min();
+    if let Some(ts) = last {
+        if now - ts >= dms(c.min_notice_days) {
+            return Ok(true);
+        }
+        log(&format!("deadline passed; waiting until {} UTC (notice period)", fmt_ts(ts + dms(c.min_notice_days))));
+        return Ok(false);
+    }
+    let text = format!(
+        "{{owner}}: deadman switch. The deadline passed while this couldn't reach the server, so you get extra time: \
+         the messages go out on {} UTC unless you send any message here (or \"pause 7\").",
+        fmt_ts(now + dms(c.min_notice_days))
+    );
+    sh.post_all(&format!("deadman-lastcall-{}-{now}", t.cycle), &text, true);
+    if let Some(e) = &c.email {
+        if let Err(err) = send_email(e, &e.owner_email, "Deadman switch: please check in", &text.replace("{owner}", "Hi")) {
+            log(&format!("warning email failed: {err:#}"));
+        }
+    }
+    sh.put_all("last-call", json!({"for_checkin": t.cycle, "ts": now}))?;
+    log("deadline passed without a recent warning: posted one, waiting");
+    Ok(false)
 }
 
 /// No homeserver answers. Sends the email from this machine's own record once
