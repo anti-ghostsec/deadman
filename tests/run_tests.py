@@ -272,12 +272,45 @@ try:
     run(home, "run")
     check("a check-in after the main messages stops it", not handover())
 
+    print("pause")
+    say = lambda body: urllib.request.urlopen(
+        f"http://127.0.0.1:{MAIN}/test/owner_says?body={urllib.parse.quote(body)}").read()
+    import urllib.parse
+    start()
+    run(home, "arm")
+    say(f"pause {30 / DAY}")
+    code, out = run(home, "run")
+    check("pause confirmed in the room", len(lines(lambda l: "Paused until" in l)) >= 1, out)
+    time.sleep(TIMEOUT + 2)
+    runs_parallel(home, vps)
+    check("nothing sent during the pause + timeout", not lines(lambda l: "Goodbye" in l))
+    time.sleep(30 + 2)
+    runs_parallel(home, vps); runs_parallel(home, vps)
+    check("sent once the pause and timeout run out", len(lines(lambda l: "Goodbye" in l)) == 2,
+          lines(lambda l: "Goodbye" in l))
+    start()
+    run(home, "arm")
+    say("pause 5")
+    run(home, "run")
+    say("resume")
+    run(home, "run")
+    check("resume ends the pause", len(lines(lambda l: "Pause ended" in l)) >= 1)
+    time.sleep(TIMEOUT + 2)
+    run(home, "run")
+    check("after resume it fires on the normal timeout", len(lines(lambda l: "Goodbye" in l)) == 2)
+    start()
+    run(home, "arm")
+    say("pause 400")
+    code, out = run(home, "status")
+    left = float(out.split("go out in ")[1].split(" days")[0])
+    check("pause capped at 30 days", abs(left - 30 - TIMEOUT / DAY) < 0.01, out)
+
     print("VPS expiry")
     start()
     today = datetime.datetime.now(datetime.timezone.utc).date()
     for days_ahead, guard, want in [(2, 0, 1.0), (10, 0, None), (1, 2, 2.0)]:
         x = today + datetime.timedelta(days=days_ahead)
-        cfg = config("exp", f'expires = "{x}"\nexpiry_margin_days = 1')
+        cfg = config("exp", f'expires = "{x}"\nexpiry_margin_days = 1\nfire_before_expiry = true')
         txt = cfg.read_text().replace(f"timeout_days = {TIMEOUT / DAY}", "timeout_days = 3")
         txt = txt.replace("min_silence_days = 0", f"min_silence_days = {guard}")
         cfg.write_text(txt)
@@ -293,6 +326,13 @@ try:
         else:
             exp_left = (midnight - now).total_seconds() / DAY - 1
             check(f"expiry in {days_ahead}d: a day before expiry", abs(left - exp_left) < 0.01, f"{out} want {exp_left:.2f}")
+    x = today + datetime.timedelta(days=2)
+    cfg = config("exp2", f'expires = "{x}"')
+    cfg.write_text(cfg.read_text().replace(f"timeout_days = {TIMEOUT / DAY}", "timeout_days = 3"))
+    run(cfg, "arm")
+    code, out = run(cfg, "status")
+    left = float(out.split("go out in ")[1].split(" days")[0])
+    check("by default the VPS date doesn't bring it forward", abs(left - 3) < 0.01, out)
 finally:
     stop()
 

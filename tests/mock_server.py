@@ -77,7 +77,8 @@ class H(BaseHTTPRequestHandler):
     def route(self, m):
         u = urlparse(self.path)
         if u.path == "/test/owner_says":
-            add(CTL, OWNER, "m.room.message", {"msgtype": "m.text", "body": "alive"})
+            q = dict(x.split("=", 1) for x in u.query.split("&") if "=" in x)
+            add(CTL, OWNER, "m.room.message", {"msgtype": "m.text", "body": unquote(q.get("body", "alive"))})
             return self.j(200, {})
         if open(f"down-{NAME}").read().strip() == "1":
             return self.j(502, {"error": "down"})

@@ -43,6 +43,13 @@ struct Config {
     expires: Option<String>,
     #[serde(default = "d_one")]
     expiry_margin_days: f64,
+    /// Fire a day before `expires` when that is sooner than the timeout.
+    /// Off by default: the date is then only a reminder in the warnings.
+    #[serde(default)]
+    fire_before_expiry: bool,
+    /// Longest pause the owner can ask for, in days.
+    #[serde(default = "d_max_pause")]
+    max_pause_days: f64,
     /// Never fire sooner than this after a check-in, even near expiry.
     #[serde(default = "d_two")]
     min_silence_days: f64,
@@ -58,6 +65,7 @@ fn d_timeout() -> f64 { 3.0 }
 fn d_warn() -> Vec<f64> { vec![1.0, 0.25] }
 fn d_one() -> f64 { 1.0 }
 fn d_two() -> f64 { 2.0 }
+fn d_max_pause() -> f64 { 30.0 }
 
 #[derive(Deserialize)]
 struct AcctCfg {
@@ -325,25 +333,42 @@ impl Mx {
         self.req("GET", &p, None)
     }
 
-    fn latest_from(&self, room: &str, user: &str) -> Result<Option<i64>> {
+    /// The time of `user`'s newest message, and their newest pause/resume
+    /// command among the last 100 events (time, text).
+    fn latest_from(&self, room: &str, user: &str) -> Result<(Option<i64>, Option<(i64, String)>)> {
         let mut from: Option<String> = None;
-        for _ in 0..50 {
+        let mut newest = None;
+        let mut cmd = None;
+        for page in 0..50 {
             let v = self.messages(room, from.as_deref(), 100)?;
             let chunk = v["chunk"].as_array().cloned().unwrap_or_default();
             for ev in &chunk {
                 let ours = ev.get("state_key").is_some()
                     || ev["type"].as_str().is_some_and(|t| t.starts_with(STATE_TYPE))
                     || ev["content"][MARK].as_bool() == Some(true);
-                if ev["sender"].as_str() == Some(user) && !ours {
-                    return Ok(ev["origin_server_ts"].as_i64());
+                if ev["sender"].as_str() != Some(user) || ours {
+                    continue;
                 }
+                let ts = ev["origin_server_ts"].as_i64();
+                if newest.is_none() {
+                    newest = ts;
+                }
+                if page == 0 && cmd.is_none() {
+                    let body = ev["content"]["body"].as_str().unwrap_or("");
+                    if pause_word(body) {
+                        cmd = ts.map(|t| (t, body.to_string()));
+                    }
+                }
+            }
+            if newest.is_some() {
+                return Ok((newest, cmd));
             }
             match v["end"].as_str() {
                 Some(e) if !chunk.is_empty() => from = Some(e.to_string()),
                 _ => break,
             }
         }
-        Ok(None)
+        Ok((newest, cmd))
     }
 }
 
@@ -420,6 +445,8 @@ struct Local {
     last_checkin_ms: i64,
     armed: bool,
     expires_ms: Option<i64>,
+    #[serde(default)]
+    pause_until: i64,
     email_for_checkin: i64,
     email_done: Vec<String>,
 }
@@ -575,20 +602,53 @@ fn announce_count(an: &Announce) -> Result<String> {
 // ---------- timer ----------
 
 struct Timer {
+    /// the owner's last check-in
     checkin: i64,
+    /// when the countdown started: the check-in, or the end of a pause.
+    /// Progress records are keyed by it.
+    cycle: i64,
     deadline: i64,
     expires: Option<i64>,
+    pause_until: i64,
 }
 
-fn timer(c: &Config, checkin: i64, expires: Option<i64>) -> Timer {
-    let mut deadline = checkin + dms(c.timeout_days);
-    if let Some(x) = expires {
+fn timer(c: &Config, checkin: i64, expires: Option<i64>, pause_until: i64) -> Timer {
+    let cycle = checkin.max(pause_until);
+    let mut deadline = cycle + dms(c.timeout_days);
+    if let (true, Some(x)) = (c.fire_before_expiry, expires) {
         let early = x - dms(c.expiry_margin_days);
         if early < deadline {
-            deadline = early.max(checkin + dms(c.min_silence_days));
+            deadline = early.max(cycle + dms(c.min_silence_days));
         }
     }
-    Timer { checkin, deadline, expires }
+    Timer { checkin, cycle, deadline, expires, pause_until }
+}
+
+/// Is this message a pause or resume command?
+fn pause_word(body: &str) -> bool {
+    let w = body.trim().to_lowercase();
+    let first = w.split_whitespace().next().unwrap_or("");
+    matches!(first, "pause" | "resume" | "unpause")
+}
+
+/// "pause" (7 days), "pause 10", "pause 10 days", "pause until 2027-01-05",
+/// "resume". Returns when the pause ends (`at` for resume).
+fn parse_pause(body: &str, at: i64, max_days: f64) -> Option<i64> {
+    let w = body.trim().to_lowercase();
+    let mut it = w.split_whitespace();
+    match it.next()? {
+        "resume" | "unpause" => Some(at),
+        "pause" => {
+            let rest: Vec<&str> = it.collect();
+            let until = match rest.as_slice() {
+                [] => at + dms(7.0),
+                ["until", d, ..] => parse_date(d).ok()?,
+                [n, ..] => at + dms(n.trim_end_matches('d').parse::<f64>().ok().filter(|n| *n > 0.0)?),
+            };
+            Some(until.min(at + dms(max_days)))
+        }
+        _ => None,
+    }
 }
 
 fn config_expiry(c: &Config) -> Result<Option<i64>> {
@@ -596,19 +656,58 @@ fn config_expiry(c: &Config) -> Result<Option<i64>> {
 }
 
 /// Newest check-in seen anywhere: owner events, the shared record, arming, local memory.
-fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<(i64, Option<i64>)>> {
+struct Seen {
+    checkin: i64,
+    expires: Option<i64>,
+    pause_until: i64,
+    /// a pause/resume command first seen on this run
+    new_pause: Option<String>,
+}
+
+fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<Seen>> {
     let armed = sh.newest("armed");
     let Some(armed) = armed else { return Ok(None) };
     if armed["armed"].as_bool() != Some(true) {
         return Ok(None);
     }
-    let mut ck = armed["at"].as_i64().unwrap_or(0).max(local.last_checkin_ms);
+    let armed_at = armed["at"].as_i64().unwrap_or(0);
+    let mut ck = armed_at.max(local.last_checkin_ms);
+    let mut cmd: Option<(i64, String)> = None;
     for a in sh.accts {
         for who in std::iter::once(&a.owner).chain(a.also.iter()) {
             match a.mx.latest_from(&a.room, who) {
-                Ok(Some(t)) => ck = ck.max(t),
-                Ok(None) => {}
+                Ok((t, c)) => {
+                    if let Some(t) = t {
+                        ck = ck.max(t);
+                    }
+                    if let Some(c) = c {
+                        if cmd.as_ref().is_none_or(|x| c.0 > x.0) {
+                            cmd = Some(c);
+                        }
+                    }
+                }
                 Err(e) => log(&format!("account {}: reading check-ins: {e:#}", a.name)),
+            }
+        }
+    }
+    // pauses: the newest command wins; one from before arming doesn't count
+    let stored = sh.newest("pause");
+    let stored_at = stored.as_ref().and_then(|v| v["at"].as_i64()).unwrap_or(0);
+    let mut pause_until = stored.as_ref().and_then(|v| v["until"].as_i64()).unwrap_or(0);
+    if stored_at < armed_at {
+        pause_until = 0;
+    }
+    let mut new_pause = None;
+    if let Some((at, body)) = cmd {
+        if at > stored_at && at > armed_at {
+            if let Some(until) = parse_pause(&body, at, c.max_pause_days) {
+                sh.put_all("pause", json!({"until": until, "at": at}))?;
+                pause_until = until;
+                new_pause = Some(if until > at {
+                    format!("Paused until {} UTC.", fmt_ts(until))
+                } else {
+                    "Pause ended.".to_string()
+                });
             }
         }
     }
@@ -619,7 +718,7 @@ fn gather(c: &Config, sh: &Shared, local: &Local) -> Result<Option<(i64, Option<
         Some(v) => v["ms"].as_i64(),
         None => config_expiry(c)?,
     };
-    Ok(Some((ck, expires)))
+    Ok(Some(Seen { checkin: ck, expires, pause_until, new_pause }))
 }
 
 // ---------- sending ----------
@@ -876,13 +975,14 @@ fn cmd_run(c: &Config) -> Result<()> {
         return offline(c, &mut local);
     }
     let sh = Shared { accts: &accts };
-    let Some((checkin, expires)) = gather(c, &sh, &local)? else {
+    let Some(seen) = gather(c, &sh, &local)? else {
         log("not armed");
         local.armed = false;
         save_local(c, &local);
         return Ok(());
     };
 
+    let (checkin, expires, pause_until) = (seen.checkin, seen.expires, seen.pause_until);
     // spread the newest check-in and expiry to every homeserver we reach
     let mut prev = 0;
     for a in &accts {
@@ -894,11 +994,12 @@ fn cmd_run(c: &Config) -> Result<()> {
     }
     // a new check-in (not the first record after arming): confirm it. The
     // fixed transaction ID keeps a second runner from posting it again.
-    if prev != 0 && checkin > prev {
-        let t = timer(c, checkin, expires);
+    if (prev != 0 && checkin > prev) || seen.new_pause.is_some() {
+        let t = timer(c, checkin, expires, pause_until);
+        let head = seen.new_pause.clone().unwrap_or_else(|| "Checked in.".into());
         sh.post_all(
             &format!("deadman-ack-{checkin}"),
-            &format!("Checked in. The messages now go out on {} UTC unless you check in again.", fmt_ts(t.deadline)),
+            &format!("{head} The messages now go out on {} UTC unless you check in again.", fmt_ts(t.deadline)),
             false,
         );
         log("new check-in confirmed");
@@ -906,9 +1007,11 @@ fn cmd_run(c: &Config) -> Result<()> {
     local.armed = true;
     local.last_checkin_ms = checkin;
     local.expires_ms = expires;
+    local.pause_until = pause_until;
+    let cycle = checkin.max(pause_until);
     for s in sh.get_all("sent-email") {
-        if s["for_checkin"].as_i64() == Some(checkin) {
-            local.email_for_checkin = checkin;
+        if s["for_checkin"].as_i64() == Some(cycle) {
+            local.email_for_checkin = cycle;
             for v in s["items"].as_array().cloned().unwrap_or_default() {
                 if let Some(x) = v.as_str() {
                     if !local.email_done.iter().any(|d| d == x) {
@@ -920,10 +1023,11 @@ fn cmd_run(c: &Config) -> Result<()> {
     }
     save_local(c, &local);
 
-    let t = timer(c, checkin, expires);
+    let t = timer(c, checkin, expires, pause_until);
+    let checkin = cycle;
     let left = t.deadline - now_ms();
     log(&format!("last check-in {:.2} days ago, {:.2} days left (via {})",
-        days(now_ms() - checkin), days(left), accts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")));
+        days(now_ms() - t.checkin), days(left), accts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")));
 
     if left > 0 {
         warn(c, &sh, &t, left)?;
@@ -968,7 +1072,7 @@ fn cmd_run(c: &Config) -> Result<()> {
 /// the day before expiry (and never before the deadline).
 fn handover_at(c: &Config, h: &Handover, t: &Timer) -> i64 {
     let mut at = t.deadline + dms(h.after_days);
-    if let Some(x) = t.expires {
+    if let (true, Some(x)) = (c.fire_before_expiry, t.expires) {
         at = at.min((x - dms(c.expiry_margin_days)).max(t.deadline));
     }
     at
@@ -984,29 +1088,37 @@ fn warn(c: &Config, sh: &Shared, t: &Timer, left: i64) -> Result<()> {
     levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let Some(level) = levels.iter().find(|w| days(left) <= **w) else { return Ok(()) };
     let key = format!("warn-{level}");
-    if sh.get_all(&key).iter().any(|s| s["for_checkin"].as_i64() == Some(t.checkin)) {
+    if sh.get_all(&key).iter().any(|s| s["for_checkin"].as_i64() == Some(t.cycle)) {
         return Ok(());
     }
     let mut text = format!(
         "{{owner}}: deadman switch. Last check-in {:.1} days ago. The messages go out in {:.1} days ({} UTC). Send any message here to reset it.",
         days(now_ms() - t.checkin), days(left), fmt_date(t.deadline)
     );
+    if t.pause_until > t.checkin {
+        text.push_str(" (That includes your pause.)");
+    }
     if let Some(x) = t.expires {
-        if t.deadline < t.checkin + dms(c.timeout_days) {
+        if t.deadline < t.cycle + dms(c.timeout_days) {
             text.push_str(&format!(
                 " This is early because the VPS expires on {}. After renewing, run: deadman expires NEW-DATE",
                 fmt_date(x)
             ));
+        } else if x - now_ms() < dms(7.0) {
+            text.push_str(&format!(
+                " Reminder: the VPS runs out on {}. To hold off the switch, send \"pause 7\" here.",
+                fmt_date(x)
+            ));
         }
     }
-    sh.post_all(&format!("deadman-warn-{}-{level}", t.checkin), &text, true);
+    sh.post_all(&format!("deadman-warn-{}-{level}", t.cycle), &text, true);
     if let Some(e) = &c.email {
         let plain = text.replace("{owner}", "Hi");
         if let Err(err) = send_email(e, &e.owner_email, "Deadman switch: please check in", &plain) {
             log(&format!("warning email failed: {err:#}"));
         }
     }
-    sh.put_all(&key, json!({"for_checkin": t.checkin, "ts": now_ms()}))?;
+    sh.put_all(&key, json!({"for_checkin": t.cycle, "ts": now_ms()}))?;
     log(&format!("sent warning ({level} days)"));
     Ok(())
 }
@@ -1020,13 +1132,13 @@ fn offline(c: &Config, local: &mut Local) -> Result<()> {
         bail!("no homeserver reachable (and never armed here)");
     }
     let expires = local.expires_ms.or(config_expiry(c)?);
-    let t = timer(c, local.last_checkin_ms, expires);
+    let t = timer(c, local.last_checkin_ms, expires, local.pause_until);
     let left = t.deadline + dms(c.offline_grace_days) - now_ms();
     if left > 0 {
         bail!("no homeserver reachable; offline email in {:.2} days if nothing changes", days(left));
     }
-    if local.email_for_checkin < local.last_checkin_ms {
-        local.email_for_checkin = local.last_checkin_ms;
+    if local.email_for_checkin < t.cycle {
+        local.email_for_checkin = t.cycle;
         local.email_done.clear();
     }
     let (subject, body) = read_email(c)?;
@@ -1063,10 +1175,14 @@ fn cmd_status(c: &Config) -> Result<()> {
     }
     match gather(c, &sh, &load_local(c))? {
         None => println!("NOT ARMED"),
-        Some((ck, x)) => {
-            let t = timer(c, ck, x);
+        Some(seen) => {
+            let (ck, x) = (seen.checkin, seen.expires);
+            let t = timer(c, ck, x, seen.pause_until);
             println!("armed. last check-in {:.2} days ago. messages go out in {:.2} days ({} UTC)",
                 days(now_ms() - ck), days(t.deadline - now_ms()), fmt_date(t.deadline));
+            if t.pause_until > now_ms() {
+                println!("paused until {} UTC", fmt_ts(t.pause_until));
+            }
             if let Some(x) = x {
                 println!("VPS expires {}", fmt_date(x));
             }

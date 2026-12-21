@@ -1,8 +1,7 @@
 # deadman
 
 A dead man's switch for Matrix and email. If you stop checking in for 3 days,
-or a day before your server's paid time runs out if that comes first, it sends
-messages you wrote in advance:
+it sends messages you wrote in advance:
 
 - a DM to every user of your homeserver (and the same usernames on other
   servers, if you list them)
@@ -13,8 +12,24 @@ messages you wrote in advance:
 
 Send any message in a private `deadman` control room, from any device. There
 is one on each homeserver you configure, and a message in any of them counts.
-Reactions and edits count too. At 24 hours and 6 hours before the deadline it
-posts a warning in every control room (mentioning you) and emails you.
+Reactions and edits count too. Each check-in is confirmed with the new
+deadline. At the times in `warn_days_left` it posts a warning in every control
+room (mentioning you) and emails you.
+
+## Pausing
+
+Send one of these in a control room:
+
+```
+pause                  7 days
+pause 10               10 days (also "pause 10d", "pause 10 days")
+pause until 2027-01-05
+resume                 end the pause now
+```
+
+During a pause nothing is sent. When it ends, the normal timeout starts.
+Pauses are capped at `max_pause_days` (30). A runner that can reach no
+homeserver keeps the last pause it saw.
 
 ## How it stays reliable
 
@@ -25,10 +40,10 @@ posts a warning in every control room (mentioning you) and emails you.
   (`deadman.switch`), and each run copies them into every control room it can
   reach. If one homeserver or machine dies, the other runner still has the
   timer and sends the room post through the remaining account.
-- The VPS paid-until date is part of the deadline: messages go out a day before
-  it if that is sooner, but never sooner than 2 days after a check-in.
-  Warnings say when this is happening. Run `deadman expires DATE` after
-  renewing.
+- `expires` is the VPS paid-until date. Warnings in its last week remind you
+  to renew. With `fire_before_expiry = true` the messages go out a day before
+  it if that is sooner, but never sooner than 2 days after a check-in. Run
+  `deadman expires DATE` after renewing.
 - A runner claims a channel before sending, and every recipient is recorded
   as it goes out, so nothing is sent twice and a crash halfway resumes where
   it stopped. Matrix sends use fixed transaction IDs, so a retried request
@@ -122,7 +137,7 @@ python3 tests/run_tests.py
 Runs the real binary against two fake homeservers and a fake SMTP server with
 the timeout shrunk to seconds: warnings, check-ins on either server, two
 runners firing at once, a homeserver dying before the deadline, SMTP failing
-and recovering, both homeservers down, disarming, and the expiry date.
+and recovering, both homeservers down, disarming, pausing, and the expiry date.
 
 ## License
 
